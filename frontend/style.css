@@ -1889,4 +1889,83 @@ header p {
     display: none !important;
 }
 
+/* Math Validation & Inline HITL Editing */
+.validation-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 0.85rem 1.1rem;
+    margin-bottom: 1rem;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    font-size: 0.9rem;
+}
+
+.validation-banner.status-verified {
+    background: rgba(16, 185, 129, 0.12);
+    border-color: rgba(16, 185, 129, 0.45);
+    color: #a7f3d0;
+}
+
+.validation-banner.status-warning {
+    background: rgba(245, 158, 11, 0.14);
+    border-color: rgba(245, 158, 11, 0.55);
+    color: #fde68a;
+}
+
+.validation-badge {
+    font-weight: 700;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 0.78rem;
+    letter-spacing: 0.03em;
+}
+
+.status-verified .validation-badge {
+    background: rgba(16, 185, 129, 0.25);
+    color: #34d399;
+}
+
+.status-warning .validation-badge {
+    background: rgba(245, 158, 11, 0.25);
+    color: #fbbf24;
+}
+
+.hitl-editable-cell {
+    cursor: text;
+    transition: background 0.15s ease, outline 0.15s ease;
+    border-radius: 4px;
+}
+
+.hitl-editable-cell:hover {
+    background: rgba(255, 255, 255, 0.06);
+}
+
+.hitl-editable-cell:focus {
+    outline: 2px solid #38bdf8;
+    background: rgba(56, 189, 248, 0.12);
+}
+
+.hitl-edited-cell {
+    background: rgba(56, 189, 248, 0.14) !important;
+    box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.45);
+}
+
+tr.hitl-flagged-row {
+    background: rgba(245, 158, 11, 0.10) !important;
+}
+
+tr.hitl-flagged-row td:first-child {
+    border-left: 3px solid #f59e0b;
+}
+
+.hitl-row-warning {
+    display: block;
+    font-size: 0.75rem;
+    color: #fbbf24;
+    margin-top: 3px;
+}
+
 

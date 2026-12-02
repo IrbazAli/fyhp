@@ -422,61 +422,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
             const columns = data.columns || [];
             const rows = data.table || [];
-            currentTableData = { columns, rows };
+            currentTableData = {
+                columns: [...columns],
+                rows: rows.map(r => [...r]),
+                originalRows: rows.map(r => [...r]),
+                imageUrl: data.image_url || '',
+                validation: data.validation || null
+            };
 
-            statsSpan.textContent = `(${columns.length} Columns, ${rows.length} Rows)`;
-
-            // Build Table Header
-            thead.innerHTML = '';
-            const headerTr = document.createElement('tr');
-            columns.forEach(colName => {
-                const th = document.createElement('th');
-                th.textContent = colName;
-                headerTr.appendChild(th);
-            });
-            thead.appendChild(headerTr);
-
-            // Build Table Body
-            tbody.innerHTML = '';
-            rows.forEach(rowCells => {
-                const tr = document.createElement('tr');
-                rowCells.forEach((cellText, colIdx) => {
-                    const td = document.createElement('td');
-                    const colName = columns[colIdx] || '';
-                    const val = (cellText !== null && cellText !== undefined) ? String(cellText).trim() : '';
-
-                    if (colName.includes('تاریخ') || colName.includes('Date')) {
-                        td.className = 'col-date';
-                        if (val && val !== '—' && val !== '-') {
-                            td.innerHTML = `<span class="cell-badge date-badge">${val}</span>`;
-                        } else {
-                            td.innerHTML = `<span class="empty-dash">—</span>`;
-                        }
-                    } else if (colName.includes('آمدن') || colName.includes('تفصیل') || colName.includes('Description') || colName.includes('Particulars')) {
-                        td.className = 'col-desc';
-                        if (val && val !== '—') {
-                            td.innerHTML = `<span class="urdu-desc">${val}</span>`;
-                        } else {
-                            td.innerHTML = `<span class="empty-dash">—</span>`;
-                        }
-                    } else if (colName.includes('صفحہ') || colName.includes('صفحه') || colName.includes('Folio') || colName.includes('Page')) {
-                        td.className = 'col-folio';
-                        if (val && val !== '—' && val !== '-') {
-                            td.innerHTML = `<span class="cell-badge folio-badge">${val}</span>`;
-                        } else {
-                            td.innerHTML = `<span class="empty-dash">—</span>`;
-                        }
-                    } else if (colName.includes('رقم') || colName.includes('Amount')) {
-                        td.className = 'col-amount';
-                        td.innerHTML = formatAmount(val);
-                    } else {
-                        td.textContent = (val !== '') ? val : '—';
-                    }
-
-                    tr.appendChild(td);
-                });
-                tbody.appendChild(tr);
-            });
+            renderLedgerTableAndValidation(currentTableData.columns, currentTableData.rows, currentTableData.validation);
 
             // Store raw JSON
             if (data.raw_json) {
@@ -486,6 +440,195 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         }
     }
+
+    function renderValidationBanner(bannerEl, validation, fixBtnEl) {
+        if (!bannerEl) return;
+        if (!validation) {
+            bannerEl.classList.add('hidden');
+            if (fixBtnEl) fixBtnEl.classList.add('hidden');
+            return;
+        }
+        bannerEl.classList.remove('hidden', 'status-verified', 'status-warning');
+        const isOk = Boolean(validation.is_valid);
+        bannerEl.classList.add(isOk ? 'status-verified' : 'status-warning');
+
+        const badgeText = isOk ? '✅ ALL VERIFIED' : `⚠️ ${validation.status || 'NEEDS REVIEW'}`;
+        const sumText = (validation.sum_of_amounts !== undefined)
+            ? `Computed Sum: ${Number(validation.sum_of_amounts).toLocaleString('en-US')}/-`
+            : '';
+
+        bannerEl.innerHTML = `
+            <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                <span class="validation-badge">${badgeText}</span>
+                <span>${validation.audit_summary || ''}</span>
+            </div>
+            ${sumText ? `<span style="font-weight:700; font-family:monospace;">${sumText}</span>` : ''}
+        `;
+
+        if (fixBtnEl) {
+            const hasFix = (validation.row_results || []).some(r => r.suggested_correction && r.suggested_correction.suggested_value !== undefined);
+            fixBtnEl.classList.toggle('hidden', !hasFix);
+        }
+    }
+
+    function renderLedgerTableAndValidation(columns, rows, validation) {
+        statsSpan.textContent = `(${columns.length} Columns, ${rows.length} Rows)`;
+        const bannerEl = document.getElementById('ledger-validation-banner');
+        const fixBtnEl = document.getElementById('btn-apply-fix');
+        renderValidationBanner(bannerEl, validation, fixBtnEl);
+
+        const flaggedSet = new Set((validation && validation.flagged_rows) || []);
+        const rowResults = (validation && validation.row_results) || [];
+
+        // Build Table Header
+        thead.innerHTML = '';
+        const headerTr = document.createElement('tr');
+        columns.forEach(colName => {
+            const th = document.createElement('th');
+            th.textContent = colName;
+            headerTr.appendChild(th);
+        });
+        const statusTh = document.createElement('th');
+        statusTh.textContent = 'Audit';
+        headerTr.appendChild(statusTh);
+        thead.appendChild(headerTr);
+
+        // Build Table Body with Inline HITL Editing
+        tbody.innerHTML = '';
+        rows.forEach((rowCells, rowIdx) => {
+            const tr = document.createElement('tr');
+            const isFlagged = flaggedSet.has(rowIdx);
+            const rowRes = rowResults[rowIdx] || {};
+            if (isFlagged) {
+                tr.classList.add('hitl-flagged-row');
+                if (rowRes.warning_message) tr.title = rowRes.warning_message;
+            }
+
+            rowCells.forEach((cellText, colIdx) => {
+                const td = document.createElement('td');
+                const colName = columns[colIdx] || '';
+                const val = (cellText !== null && cellText !== undefined) ? String(cellText).trim() : '';
+
+                td.contentEditable = "true";
+                td.spellcheck = false;
+                td.classList.add('hitl-editable-cell');
+                td.dataset.rowIdx = String(rowIdx);
+                td.dataset.colIdx = String(colIdx);
+
+                if (currentTableData.originalRows && currentTableData.originalRows[rowIdx] &&
+                    String(currentTableData.originalRows[rowIdx][colIdx] ?? '').trim() !== val) {
+                    td.classList.add('hitl-edited-cell');
+                }
+
+                if (colName.includes('تاریخ') || colName.includes('Date')) {
+                    td.classList.add('col-date');
+                    td.textContent = (val && val !== '—' && val !== '-') ? val : '—';
+                } else if (colName.includes('آمدن') || colName.includes('تفصیل') || colName.includes('Description') || colName.includes('Particulars')) {
+                    td.classList.add('col-desc', 'urdu-desc');
+                    td.textContent = (val && val !== '—') ? val : '—';
+                } else if (colName.includes('صفحہ') || colName.includes('صفحه') || colName.includes('Folio') || colName.includes('Page')) {
+                    td.classList.add('col-folio');
+                    td.textContent = (val && val !== '—' && val !== '-') ? val : '—';
+                } else if (colName.includes('رقم') || colName.includes('Amount')) {
+                    td.classList.add('col-amount', 'amount-val');
+                    td.textContent = (val && val !== '—' && val !== '-') ? val : '—';
+                } else {
+                    td.textContent = (val !== '') ? val : '—';
+                }
+
+                td.addEventListener('keydown', (e) => {
+                    if (e.key === 'Enter') {
+                        e.preventDefault();
+                        td.blur();
+                    }
+                });
+                td.addEventListener('blur', () => {
+                    const edited = td.textContent.trim();
+                    const cleanVal = (edited === '—') ? '' : edited;
+                    currentTableData.rows[rowIdx][colIdx] = cleanVal;
+                    const orig = String((currentTableData.originalRows?.[rowIdx]?.[colIdx]) ?? '').trim();
+                    td.classList.toggle('hitl-edited-cell', cleanVal !== orig);
+                });
+
+                tr.appendChild(td);
+            });
+
+            const auditTd = document.createElement('td');
+            auditTd.style.fontSize = '0.78rem';
+            if (isFlagged) {
+                auditTd.innerHTML = `<span style="color:#fbbf24; font-weight:700;">⚠️ Review</span>` +
+                    (rowRes.warning_message ? `<span class="hitl-row-warning">${rowRes.warning_message}</span>` : '');
+            } else {
+                auditTd.innerHTML = `<span style="color:#34d399; font-weight:600;">✓ OK</span>`;
+            }
+            tr.appendChild(auditTd);
+            tbody.appendChild(tr);
+        });
+    }
+
+    window.revalidateLedgerTable = async function() {
+        if (!currentTableData || !currentTableData.columns) return;
+        try {
+            const resp = await fetch(`${BACKEND_BASE}/api/validate`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    columns: currentTableData.columns,
+                    table: currentTableData.rows
+                })
+            });
+            const data = await parseJsonResponse(resp);
+            currentTableData.validation = data.validation;
+            renderLedgerTableAndValidation(currentTableData.columns, currentTableData.rows, currentTableData.validation);
+        } catch (err) {
+            alert('Validation failed: ' + err.message);
+        }
+    };
+
+    window.applySuggestedFix = async function() {
+        const val = currentTableData?.validation;
+        if (!val || !val.row_results) return;
+        let applied = false;
+        val.row_results.forEach((lr, idx) => {
+            const sug = lr.suggested_correction;
+            if (sug && sug.suggested_value !== undefined && sug.column_idx !== undefined && currentTableData.rows[idx]) {
+                currentTableData.rows[idx][sug.column_idx] = String(sug.suggested_value);
+                applied = true;
+            }
+        });
+        if (applied) {
+            await window.revalidateLedgerTable();
+        }
+    };
+
+    window.saveHitlCorrections = async function() {
+        if (!currentTableData || !currentTableData.columns) return;
+        const btn = document.getElementById('btn-save-hitl');
+        const origLabel = btn ? btn.textContent : '';
+        if (btn) { btn.disabled = true; btn.textContent = 'Saving...'; }
+        try {
+            const resp = await fetch(`${BACKEND_BASE}/api/hitl/save`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    image_url: currentTableData.imageUrl || '',
+                    columns: currentTableData.columns,
+                    original_table: currentTableData.originalRows || currentTableData.rows,
+                    corrected_table: currentTableData.rows
+                })
+            });
+            const data = await parseJsonResponse(resp);
+            currentTableData.validation = data.validation;
+            renderLedgerTableAndValidation(currentTableData.columns, currentTableData.rows, currentTableData.validation);
+            if (btn) {
+                btn.textContent = '✅ Saved HITL Pair';
+                setTimeout(() => { btn.textContent = origLabel; btn.disabled = false; }, 2200);
+            }
+        } catch (err) {
+            alert('Failed to save HITL corrections: ' + err.message);
+            if (btn) { btn.textContent = origLabel; btn.disabled = false; }
+        }
+    };
 
     window.copyRecognizedText = function() {
         if (!wordDisplayText) return;
@@ -1573,6 +1716,9 @@ document.addEventListener('DOMContentLoaded', () => {
             statsElem.textContent = `(${rows.length} Rows Extracted | Stage D: ${dTime}s, Stage E: ${eTime}s)`;
         }
 
+        renderValidationBanner(document.getElementById('stage-f-validation-banner'), manifest.validation || null, null);
+        const flaggedSet = new Set((manifest.validation && manifest.validation.flagged_rows) || []);
+
         if (btnDownloadXlsx) {
             btnDownloadXlsx.href = `${BACKEND_BASE}/api/qwen_pipeline/job/${activeJobId}/export/xlsx`;
         }
@@ -1593,10 +1739,13 @@ document.addEventListener('DOMContentLoaded', () => {
         `;
         pipelineThead.appendChild(trHead);
 
-        // Build Table Body
+        // Build Table Body (with inline HITL editing)
         pipelineTbody.innerHTML = '';
-        rows.forEach(r => {
+        rows.forEach((r, rowIdx) => {
             const tr = document.createElement('tr');
+            if (flaggedSet.has(rowIdx)) {
+                tr.classList.add('hitl-flagged-row');
+            }
             const stageE = r.stage_e_fields || {};
             const cells = stageE.cells || {};
             const stageD = r.stage_d_transcription || {};
@@ -1605,7 +1754,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const colCellsHtml = columns.map(c => {
                 const val = cells[c.col_id] || '';
                 const isUrdu = /[\u0600-\u06FF]/.test(val);
-                return `<td class="${isUrdu ? 'urdu-desc' : ''}">${val !== '' ? val : '<span class="empty-dash">—</span>'}</td>`;
+                return `<td contenteditable="true" spellcheck="false" class="hitl-editable-cell ${isUrdu ? 'urdu-desc' : ''}" data-row-id="${r.row_id}" data-col-id="${c.col_id}">${val !== '' ? val : '—'}</td>`;
             }).join('');
 
             const flags = (r.validation_flags || []).concat(stageE.review_flags || []);
@@ -1624,6 +1773,43 @@ document.addEventListener('DOMContentLoaded', () => {
             pipelineTbody.appendChild(tr);
         });
     }
+
+    window.saveStageFHitl = async function() {
+        if (!activeJobId) return;
+        const btn = document.getElementById('btn-stage-f-hitl');
+        const origText = btn ? btn.textContent : '';
+        if (btn) { btn.disabled = true; btn.textContent = 'Validating & Saving...'; }
+
+        const rowMap = {};
+        pipelineTbody.querySelectorAll('td[data-row-id][data-col-id]').forEach(td => {
+            const rid = td.dataset.rowId;
+            const cid = td.dataset.colId;
+            const raw = td.textContent.trim();
+            if (!rowMap[rid]) rowMap[rid] = {};
+            rowMap[rid][cid] = (raw === '—') ? '' : raw;
+        });
+
+        const payloadRows = Object.keys(rowMap).map(rid => ({ row_id: rid, cells: rowMap[rid] }));
+        try {
+            const resp = await fetch(`${BACKEND_BASE}/api/qwen_pipeline/job/${activeJobId}/hitl_update`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ rows: payloadRows })
+            });
+            const data = await parseJsonResponse(resp);
+            if (data.manifest) {
+                activeManifest = data.manifest;
+                renderStageFResults(activeManifest);
+            }
+            if (btn) {
+                btn.textContent = '✅ Validated & Saved';
+                setTimeout(() => { btn.textContent = origText; btn.disabled = false; }, 2200);
+            }
+        } catch (err) {
+            alert('Failed to update Stage F HITL: ' + err.message);
+            if (btn) { btn.textContent = origText; btn.disabled = false; }
+        }
+    };
 
     window.addEventListener('resize', () => {
         if (activeManifest && !pipelineReviewSection.classList.contains('hidden')) {

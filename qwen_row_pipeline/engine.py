@@ -520,7 +520,7 @@ class QwenRowPipelineRunner:
 
         # 2. Prepare factor-28 localization image
         transform = prepare_localization_image(
-            canonical_img, job_paths["localization_image_path"], max_pixels=602112
+            canonical_img, job_paths["localization_image_path"], max_pixels=1605632
         )
         with open(job_paths["transforms_path"], "w", encoding="utf-8") as f:
             json.dump(transform, f, indent=2)
@@ -531,7 +531,7 @@ class QwenRowPipelineRunner:
         # 3. Stage A prompt
         stage_a_prompt = build_stage_a_prompt(input_w, input_h)
         gen_settings = {
-            "max_new_tokens": 3072,
+            "max_new_tokens": 4096,
             "do_sample": False,
             "min_pixels": input_w * input_h,
             "max_pixels": input_w * input_h
@@ -700,7 +700,7 @@ class QwenRowPipelineRunner:
         # 3. Deterministic generation
         model, processor, _ = get_shared_vlm(self.model_path)
         gen_settings = {
-            "max_new_tokens": 768,
+            "max_new_tokens": 1024,
             "do_sample": False,
             "min_pixels": in_dim["width"] * in_dim["height"],
             "max_pixels": in_dim["width"] * in_dim["height"]
@@ -927,7 +927,7 @@ class QwenRowPipelineRunner:
                 processor,
                 crop_path,
                 stage_d_prompt,
-                max_new_tokens=256,
+                max_new_tokens=512,
                 max_pixels=pixel_budget
             )
             total_d_time += d_duration
@@ -961,7 +961,7 @@ class QwenRowPipelineRunner:
                 processor,
                 crop_path,
                 stage_e_prompt,
-                max_new_tokens=512,
+                max_new_tokens=1024,
                 max_pixels=pixel_budget
             )
             total_e_time += e_duration
@@ -1015,7 +1015,7 @@ class QwenRowPipelineRunner:
                 f"stage_d_{row_id}",
                 raw_prompt=stage_d_prompt,
                 raw_response=raw_d_output,
-                generation_settings={"max_new_tokens": 256, "do_sample": False},
+                generation_settings={"max_new_tokens": 512, "do_sample": False},
                 parsed_json=None,
                 duration_s=d_duration,
                 is_truncated=is_d_trunc
@@ -1025,7 +1025,7 @@ class QwenRowPipelineRunner:
                 f"stage_e_{row_id}",
                 raw_prompt=stage_e_prompt,
                 raw_response=raw_e_output,
-                generation_settings={"max_new_tokens": 512, "do_sample": False},
+                generation_settings={"max_new_tokens": 1024, "do_sample": False},
                 parsed_json=parsed_e,
                 duration_s=e_duration,
                 is_truncated=is_e_trunc

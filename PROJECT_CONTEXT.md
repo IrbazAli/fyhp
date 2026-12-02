@@ -458,6 +458,35 @@ Implemented the complete end-to-end Qwen-based row segmentation experiment (**Qw
   - Generated `conversation.md` (340 KB, 99 user turns) encompassing all turns across Part 1 (`74342d71`) and Part 2 (`cf986ea1`), including ViT patches, multimodal fusion, Kraken BLLA, 5-engine segmentation benchmark, Google Drive backup audit, and export execution.
   - Synchronized `complete_conversation_history.md` and `complete_conversation_history.docx`.
 
+## Authorized Changes (2026-11-26 / 2026-11-30) — New Workstation Setup & PUCIT-OHUL v2 Continual Training
+
+- **New Workstation Environment (`gpu-lab-Precision-3680`)**:
+  - Hardware: NVIDIA RTX 4000 Ada Generation (`20,475 MiB` VRAM), Ubuntu 26.04.1 LTS.
+  - Installed Python 3.12.16 `venv/` via `uv`, PyTorch `2.5.1+cu121`, all pinned packages from `requirements.txt` plus sub-dependencies (`werkzeug`, `blinker`, `et-xmlfile`, `shapely`, `scipy`, `scikit-image`, `lxml`, `iso639-lang`, `lightning`, `coremltools`, `cattrs`, `opt-einsum`), and downloaded `Qwen/Qwen2.5-VL-7B-Instruct` into `./qwen2.5-vl-7b/`.
+- **PUCIT-OHUL v2 Dataset Preparation ([`build_pucit_dataset.py`](file:///home/i232075/Desktop/FYP/build_pucit_dataset.py))**:
+  - Parsed `train_labels_v2.xlsx` and `test_labels_v2.xlsx` (`Revised` column) paired with `PUCIT_OHUL_Dataset/`.
+  - Filtered out rows containing editorial strikethrough markup (`*...*`) or `cutting`/`ambiguous`/`removed` flags (`174` skipped in train, `50` in test; `0` missing PNGs).
+  - Blended `6,315` clean PUCIT v2 train lines with `4×` oversampled `627` Aasaan Khata ledger word crops (`2,508`) into `dataset/train_combined_pucit.json` (`8,823` total records) and `dataset/val_pucit.json` (`862` records).
+- **Continual QLoRA Fine-Tuning ([`train_pucit_qwen.py`](file:///home/i232075/Desktop/FYP/train_pucit_qwen.py))**:
+  - Resumed trainable LoRA weights from `./local_adapter_10991` (preserving NUST UHWR + Ledger knowledge; `47,589,376` trainable params, `0.5706%`, `max_pixels=100352`).
+  - Phase 1 ran to step 908/1104 (loss `0.1028`, saving `checkpoint-800`); Phase 2 resumed `checkpoint-800` safetensors for 1 full polishing epoch (`552/552` steps, `batch_size=4, grad_accum=4`, `lr=2e-5`, 48m 15s, average `train_loss: 0.1152`).
+  - Saved final adapter (`190.4 MB` safetensors) to `./local_adapter_pucit/`.
+- **Measured Verification on `./local_adapter_pucit`**:
+  - `PUCIT_OHUL_Dataset/test_lines/59-1.png`: Target *"ہم ٹیکنالوجی کو اس کے منفی اثرات کی بنا پر آئے دن"* -> Pred *"ہم ٹیکنالوجی کو اس کے صنفی اثرات کی بنایر آئے دن"*
+  - `PUCIT_OHUL_Dataset/test_lines/77-17.png`: Target *"بے حد ضروری ہیں جو بچوں کو اعلیٰ تعلیم"* -> Pred *"بے حد ضروری ہیں جو بچوں کو اپنی تعلیم"*
+  - `PUCIT_OHUL_Dataset/test_lines/91-53.png`: Target *"دیا ’’میں نہ ڈاکٹر بننا چاہتا ہوں نہ جج ۔"* -> Pred *"دیا“ میں نہ ڈاکٹر بننا چاہتا ہوں نہ جج۔"*
+  - Ledger crop `4_crop_010_ماما_طالب_حسین.png`: *"ماما طالب حسین"* (exact match)
+  - Ledger crop `15_crop_024_ڈھلی.png`: *"ڈھلی"* (exact match)
+- **Adapter Merge ([`merge_adapters.py`](file:///home/i232075/Desktop/FYP/merge_adapters.py))**:
+  - Backed up prior `./combined_adapter/` to `./combined_adapter.bak_pre_pucit/` and merged `./local_adapter_627` (`0.4`) + `./local_adapter_pucit` (`0.6`) into `./combined_adapter/` (`r=24, alpha=48`).
+- **Extended Inference Token & Pixel Budgets (RTX 4000 Ada 20 GB VRAM)**:
+  - [`server.py`](file:///home/i232075/Desktop/FYP/server.py): Full-page mode raised from `max_pixels=602112` / `max_new_tokens=1536` to `max_pixels=1605632` (~2,048 visual tokens) / `max_new_tokens=4096`; word/line mode raised from `100352` / `128` to `200704` / `256`.
+  - [`qwen_row_pipeline/engine.py`](file:///home/i232075/Desktop/FYP/qwen_row_pipeline/engine.py): Stage A localization raised from `max_pixels=602112` / `max_new_tokens=3072` to `1605632` / `4096`; Stage B `768 -> 1024`; Stage D `256 -> 512`; Stage E `512 -> 1024`.
+- **Connected Validation + Inline HITL Editing Inside Flask**:
+  - [`math_engine.py`](file:///home/i232075/Desktop/FYP/math_engine.py): Added `validate_ledger_table(columns, rows)` supporting itemized `qty × rate` bills, running-balance (`نام`/`جمع`/`بقایا`) ledgers, and single-amount *Roznamcha* tables (`کل`/`میزان` total checks); fixed empty-input validation returning `NO_DATA` instead of `ALL_VERIFIED`.
+  - [`server.py`](file:///home/i232075/Desktop/FYP/server.py) & [`qwen_row_pipeline/routes.py`](file:///home/i232075/Desktop/FYP/qwen_row_pipeline/routes.py): Wired `validate_ledger_table` into `/upload`, `/api/sample`, and Stage F `/transcribe`; added `/api/validate`, `/api/hitl/save` (appending SHA-256-tagged correction pairs to `dataset/hitl_corrections.jsonl`), and `/api/qwen_pipeline/job/<job_id>/hitl_update`.
+  - [`frontend/index.html`](file:///home/i232075/Desktop/FYP/frontend/index.html), [`frontend/script.js`](file:///home/i232075/Desktop/FYP/frontend/script.js), [`frontend/style.css`](file:///home/i232075/Desktop/FYP/frontend/style.css): Added math validation banners, row audit highlights, inline `contenteditable` cells, **Re-validate Math**, **Apply Suggested Fix**, and **Save HITL Corrections** controls for both Full Ledger Page and Stage F views.
+
 ## Useful commands for a future authorized task
 
 Run from the project root:

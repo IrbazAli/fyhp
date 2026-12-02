@@ -12,12 +12,14 @@ Flask Blueprint for Qwen Row Pipeline endpoints:
 
 import os
 import uuid
+from datetime import datetime, timezone
 from flask import Blueprint, request, jsonify, send_file, send_from_directory, current_app
 from werkzeug.utils import secure_filename
 
+from math_engine import validate_ledger_table
 from qwen_row_pipeline.engine import QwenRowPipelineRunner
 from qwen_row_pipeline.kraken_engine import KrakenBLLAPreprocessor
-from qwen_row_pipeline.storage import JOBS_BASE_DIR, load_manifest
+from qwen_row_pipeline.storage import JOBS_BASE_DIR, load_manifest, save_manifest
 from segmentation_benchmark import (
     run_single_engine,
     run_comparative_benchmark,
@@ -266,10 +268,58 @@ def transcribe_crops(job_id: str):
 
     try:
         res = runner.transcribe_and_assign_reviewed_crops(safe_job_id, pixel_budget=pixel_budget)
+        manifest = res.get("manifest") if isinstance(res, dict) else None
+        if manifest:
+            cols = [c.get("label") or c.get("col_id", "") for c in manifest.get("columns", [])]
+            col_ids = [c.get("col_id", "") for c in manifest.get("columns", [])]
+            table_rows = [
+                [r.get("stage_e_fields", {}).get("cells", {}).get(cid, "") for cid in col_ids]
+                for r in manifest.get("rows", [])
+            ]
+            manifest["validation"] = validate_ledger_table(cols, table_rows)
+            manifest_path = os.path.join(JOBS_BASE_DIR, safe_job_id, "manifest.json")
+            save_manifest(manifest_path, manifest)
         return jsonify(res)
     except Exception as e:
         import traceback
         traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
+
+
+@pipeline_bp.route("/job/<job_id>/hitl_update", methods=["POST"])
+def update_stage_f_hitl(job_id: str):
+    """
+    Stage F HITL: Saves user-edited cells in manifest.json and re-runs math validation.
+    """
+    safe_job_id = secure_filename(job_id)
+    manifest_path = os.path.join(JOBS_BASE_DIR, safe_job_id, "manifest.json")
+    if not os.path.exists(manifest_path):
+        return jsonify({"error": f"Job not found: {job_id}"}), 404
+
+    data = request.get_json(force=True) or {}
+    edited_rows = {item.get("row_id"): item.get("cells", {}) for item in data.get("rows", []) if item.get("row_id")}
+
+    try:
+        manifest = load_manifest(manifest_path)
+        for r in manifest.get("rows", []):
+            rid = r.get("row_id")
+            if rid in edited_rows:
+                stage_e = r.setdefault("stage_e_fields", {})
+                stage_e["cells"] = edited_rows[rid]
+                r["hitl_edited"] = True
+
+        cols = [c.get("label") or c.get("col_id", "") for c in manifest.get("columns", [])]
+        col_ids = [c.get("col_id", "") for c in manifest.get("columns", [])]
+        table_rows = [
+            [r.get("stage_e_fields", {}).get("cells", {}).get(cid, "") for cid in col_ids]
+            for r in manifest.get("rows", [])
+        ]
+        manifest["validation"] = validate_ledger_table(cols, table_rows)
+        manifest["hitl_updated_at"] = datetime.now(timezone.utc).isoformat()
+        save_manifest(manifest_path, manifest)
+
+        return jsonify({"status": "saved", "manifest": manifest})
+    except Exception as e:
         return jsonify({"error": str(e)}), 500
 
 

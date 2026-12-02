@@ -618,6 +618,9 @@
                         <span id="pipeline-results-stats" class="detected-stats"></span>
                     </div>
                     <div class="action-buttons">
+                        <button type="button" id="btn-stage-f-hitl" class="btn-primary" style="background:#2563eb;" onclick="saveStageFHitl()">
+                            🔄 Re-validate & Save HITL
+                        </button>
                         <a id="btn-download-xlsx" href="#" class="btn-primary" style="background:#059669; text-decoration:none; display:inline-flex; align-items:center; gap:6px;">
                             📥 Download Genuine Excel (.xlsx)
                         </a>
@@ -627,6 +630,8 @@
                         <button class="btn-secondary" onclick="resetApp()">Process Another Page</button>
                     </div>
                 </div>
+
+                <div id="stage-f-validation-banner" class="validation-banner glass hidden"></div>
 
                 <div class="pipeline-table-card glass">
                     <div class="table-container">
@@ -662,7 +667,17 @@
 
                     <!-- Dynamic Table Card (Full Ledger Page Mode) -->
                     <div class="table-card glass" id="table-card-container">
-                        <h3>Transcribed Table (Columns & Rows)</h3>
+                        <div class="table-card-header-row" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:0.85rem;">
+                            <h3 style="margin:0;">Transcribed Table (Click Any Cell to Edit)</h3>
+                            <div class="hitl-toolbar" style="display:flex; gap:8px; flex-wrap:wrap;">
+                                <button type="button" id="btn-revalidate-math" class="btn-ctrl" onclick="revalidateLedgerTable()">🔄 Re-validate Math</button>
+                                <button type="button" id="btn-apply-fix" class="btn-ctrl hidden" style="border-color:#f59e0b; color:#fbbf24;" onclick="applySuggestedFix()">✨ Apply Suggested Fix</button>
+                                <button type="button" id="btn-save-hitl" class="btn-primary" style="padding:6px 14px; font-size:0.82rem; background:#059669;" onclick="saveHitlCorrections()">💾 Save HITL Corrections</button>
+                            </div>
+                        </div>
+
+                        <div id="ledger-validation-banner" class="validation-banner hidden"></div>
+
                         <div class="table-container">
                             <table id="results-table" class="urdu-table">
                                 <thead id="results-thead">
@@ -706,6 +721,6 @@
         </main>
     </div>
 
-    <script src="script.js?v=20261027_kraken_v1"></script>
+    <script src="script.js?v=20261130_hitl_v1"></script>
 </body>
 </html>

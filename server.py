@@ -14,6 +14,8 @@ import sys
 import json
 import re
 import uuid
+import hashlib
+from datetime import datetime, timezone
 from flask import Flask, request, jsonify, send_from_directory
 from werkzeug.utils import secure_filename
 from PIL import Image
@@ -22,6 +24,7 @@ import torch
 from transformers import Qwen2_5_VLForConditionalGeneration, AutoProcessor, BitsAndBytesConfig
 from qwen_vl_utils import process_vision_info
 
+from math_engine import validate_ledger_table
 from qwen_row_pipeline.engine import get_shared_vlm, GPU_GENERATION_LOCK
 from qwen_row_pipeline.routes import pipeline_bp
 
@@ -139,7 +142,7 @@ def run_vlm_on_image(image_path: str):
                 {
                     "type": "image",
                     "image": image_path,
-                    "max_pixels": 602112  # Capped to prevent CUDA OOM
+                    "max_pixels": 1605632  # Extended for RTX 4000 Ada (20 GB VRAM, ~2048 visual tokens)
                 },
                 {
                     "type": "text",
@@ -161,7 +164,7 @@ def run_vlm_on_image(image_path: str):
 
     with GPU_GENERATION_LOCK:
         with torch.inference_mode():
-            generated_ids = model.generate(**inputs, max_new_tokens=1536, do_sample=False)
+            generated_ids = model.generate(**inputs, max_new_tokens=4096, do_sample=False)
 
     generated_ids_trimmed = [
         out_ids[len(in_ids):] for in_ids, out_ids in zip(inputs.input_ids, generated_ids)
@@ -215,6 +218,11 @@ def run_vlm_on_image(image_path: str):
             return "رقم روپیہ (Amount Rs)"
         return k
 
+    def first_two_words(text: str) -> str:
+        """Keep only the first two whitespace-delimited words for sheet display."""
+        words = str(text or "").strip().split()
+        return " ".join(words[:2])
+
     table_rows = []
     for entry in raw_entries:
         if isinstance(entry, dict):
@@ -225,13 +233,16 @@ def run_vlm_on_image(image_path: str):
 
             row_cells = [
                 mapped_row.get("تاریخ (Date)", ""),
-                mapped_row.get("تفصیل آمدن (Description / Particulars)", ""),
+                first_two_words(mapped_row.get("تفصیل آمدن (Description / Particulars)", "")),
                 mapped_row.get("صفحہ (Folio)", ""),
                 mapped_row.get("رقم روپیہ (Amount Rs)", "")
             ]
             table_rows.append(row_cells)
         elif isinstance(entry, list):
-            table_rows.append([str(c).strip() for c in entry])
+            cells = [str(c).strip() for c in entry]
+            if len(cells) > 1:
+                cells[1] = first_two_words(cells[1])
+            table_rows.append(cells)
 
     return standard_columns, table_rows, parsed_json
 
@@ -252,7 +263,7 @@ def run_vlm_on_word_crop(image_path: str):
                 {
                     "type": "image",
                     "image": image_path,
-                    "max_pixels": 100352
+                    "max_pixels": 200704
                 },
                 {
                     "type": "text",
@@ -274,7 +285,7 @@ def run_vlm_on_word_crop(image_path: str):
 
     with GPU_GENERATION_LOCK:
         with torch.inference_mode():
-            generated_ids = model.generate(**inputs, max_new_tokens=128, do_sample=False)
+            generated_ids = model.generate(**inputs, max_new_tokens=256, do_sample=False)
 
     generated_ids_trimmed = [
         out_ids[len(in_ids):] for in_ids, out_ids in zip(inputs.input_ids, generated_ids)
@@ -333,11 +344,13 @@ def upload_file():
             })
         else:
             columns, table_rows, raw_json = run_vlm_on_image(dest_path)
+            validation = validate_ledger_table(columns, table_rows)
             return jsonify({
                 "mode": "ledger",
                 "columns": columns,
                 "table": table_rows,
                 "raw_json": raw_json,
+                "validation": validation,
                 "image_url": f"/temp_uploads/{filename}"
             })
     except Exception as e:
@@ -410,11 +423,13 @@ def process_sample():
 
     try:
         columns, table_rows, raw_json = run_vlm_on_image(sample_path)
+        validation = validate_ledger_table(columns, table_rows)
         return jsonify({
             "mode": "ledger",
             "columns": columns,
             "table": table_rows,
             "raw_json": raw_json,
+            "validation": validation,
             "image_url": f"/dataset/{safe_name}"
         })
     except Exception as e:
@@ -475,6 +490,74 @@ def save_word_annotations():
         json.dump(all_ann, f, ensure_ascii=False, indent=2)
 
     return jsonify({"status": "success", "saved_count": len(boxes), "image": safe_name})
+
+
+HITL_CORRECTIONS_PATH = os.path.join(DATASET_DIR, "hitl_corrections.jsonl")
+
+
+@app.route('/api/validate', methods=['POST'])
+def validate_table_endpoint():
+    """Instant deterministic math re-validation on edited table cells."""
+    data = request.get_json(force=True) or {}
+    columns = data.get("columns", [])
+    table_rows = data.get("table", [])
+    validation = validate_ledger_table(columns, table_rows)
+    return jsonify({"validation": validation})
+
+
+@app.route('/api/hitl/save', methods=['POST'])
+def save_hitl_correction():
+    """Validates and persists human-corrected ledger rows to dataset/hitl_corrections.jsonl."""
+    data = request.get_json(force=True) or {}
+    columns = data.get("columns", [])
+    original_table = data.get("original_table", [])
+    corrected_table = data.get("corrected_table", [])
+    image_url = str(data.get("image_url", "")).split("?")[0]
+
+    if not columns or not isinstance(corrected_table, list):
+        return jsonify({"error": "Missing columns or corrected_table"}), 400
+
+    validation = validate_ledger_table(columns, corrected_table)
+
+    # Resolve image path and SHA-256 if available locally
+    image_sha256 = None
+    local_image_path = None
+    if image_url.startswith("/temp_uploads/"):
+        cand = os.path.join(UPLOADS_DIR, os.path.basename(image_url))
+        if os.path.exists(cand):
+            local_image_path = cand
+    elif image_url.startswith("/dataset/"):
+        rel = image_url[len("/dataset/"):]
+        cand = os.path.abspath(os.path.join(DATASET_DIR, rel))
+        if cand.startswith(os.path.abspath(DATASET_DIR)) and os.path.exists(cand):
+            local_image_path = cand
+
+    if local_image_path:
+        h = hashlib.sha256()
+        with open(local_image_path, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        image_sha256 = h.hexdigest()
+
+    record = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "image_url": image_url,
+        "local_image_path": local_image_path,
+        "image_sha256": image_sha256,
+        "columns": columns,
+        "original_table": original_table,
+        "corrected_table": corrected_table,
+        "validation": validation,
+    }
+
+    with open(HITL_CORRECTIONS_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    return jsonify({
+        "status": "saved",
+        "validation": validation,
+        "saved_path": "dataset/hitl_corrections.jsonl"
+    })
 
 
 if __name__ == '__main__':
