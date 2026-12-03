@@ -601,6 +601,23 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     };
 
+    window.refreshHitlStats = async function() {
+        const badge = document.getElementById('hitl-dataset-badge');
+        if (!badge) return;
+        try {
+            const resp = await fetch(`${BACKEND_BASE}/api/hitl/stats`);
+            if (!resp.ok) return;
+            const st = await resp.json();
+            const adapterLabel = st.page_adapter_ready ? 'Page LoRA Active' : 'Default Adapter';
+            badge.textContent = `📚 HITL Pages: ${st.saved_pages}/${st.recommended_min} | ${adapterLabel}`;
+            if (st.page_adapter_ready) {
+                badge.style.borderColor = '#10b981';
+                badge.style.color = '#6ee7b7';
+            }
+        } catch (e) { /* ignore offline */ }
+    };
+    window.refreshHitlStats();
+
     window.saveHitlCorrections = async function() {
         if (!currentTableData || !currentTableData.columns) return;
         const btn = document.getElementById('btn-save-hitl');
@@ -620,6 +637,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const data = await parseJsonResponse(resp);
             currentTableData.validation = data.validation;
             renderLedgerTableAndValidation(currentTableData.columns, currentTableData.rows, currentTableData.validation);
+            window.refreshHitlStats();
             if (btn) {
                 btn.textContent = '✅ Saved HITL Pair';
                 setTimeout(() => { btn.textContent = origLabel; btn.disabled = false; }, 2200);

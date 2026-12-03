@@ -38,10 +38,27 @@ UNIT_FACTORS = {
 }
 
 
+def is_hallucinated_number_str(raw: Any) -> bool:
+    """Detects known VLM sequential digit hallucinations (e.g. '1234567890') or implausible >=8-digit khata entries."""
+    if raw is None:
+        return False
+    s = str(raw).strip()
+    for u_d, w_d in URDU_DIGITS.items():
+        s = s.replace(u_d, w_d)
+    digits_only = re.sub(r'\D', '', s)
+    if any(seq in digits_only for seq in ("123456", "012345", "234567", "345678", "987654")):
+        return True
+    # Only check raw single-token digit length if not an inline addition expression like '40 + 80 + 50 = 170'
+    if '+' not in s and '=' not in s and len(digits_only) >= 8:
+        return True
+    return False
+
+
 def clean_numeric_string(raw: Any) -> Optional[float]:
     """
     Cleans raw OCR / VLM text string into a clean float.
     Removes currency symbols ('/-', '/=', 'Rs', 'PKR', 'روپے'), Urdu digits, commas.
+    Supports inline '+' sums (e.g. '50+50', '40 + 80 + 50 = 170', '120+').
     """
     if raw is None:
         return None
@@ -55,15 +72,34 @@ def clean_numeric_string(raw: Any) -> Optional[float]:
     # Replace Urdu and Arabic digits with Western digits
     for u_digit, w_digit in URDU_DIGITS.items():
         text = text.replace(u_digit, w_digit)
-    
-    # Strip common Pakistani currency notation like '/-', '/=', 'Rs.', 'روپے'
-    text = re.sub(r'[\/\\\-—=]+$', '', text)      # Trailing slashes or hyphens (e.g. 2500/-)
+
+    # Handle inline equations like '40 + 80 + 50 = 170' before stripping '='
+    if '=' in text and re.search(r'\d', text):
+        lhs, rhs = text.split('=', 1)
+        lhs_clean = clean_numeric_string(lhs)
+        rhs_clean = clean_numeric_string(rhs)
+        if '+' in lhs and lhs_clean is not None:
+            return lhs_clean
+        if rhs_clean is not None:
+            return rhs_clean
+
+    # Strip common Pakistani currency notation like '/-', '/=', 'Rs.', 'روپے', trailing '+'
+    text = re.sub(r'[\/\\\-—=+]+$', '', text)
     text = re.sub(r'^(rs\.?|pkr|روپے)\s*', '', text, flags=re.IGNORECASE)
     text = re.sub(r'\s*(rs\.?|pkr|روپے)$', '', text, flags=re.IGNORECASE)
     
-    # Remove commas used as thousands separators
-    text = text.replace(',', '')
-    
+    # Remove commas and outer parentheses (e.g. '(6195)' -> '6195')
+    text = text.replace(',', '').strip()
+    if text.startswith('(') and text.endswith(')'):
+        text = text[1:-1].strip()
+
+    # Evaluate simple inline addition expressions (e.g. '50+50', '40 + 80')
+    if re.fullmatch(r'\d+(?:\.\d+)?(?:\s*\+\s*\d+(?:\.\d+)?)+', text):
+        try:
+            return float(sum(float(part.strip()) for part in text.split('+')))
+        except ValueError:
+            pass
+
     # Extract the first valid floating number found
     match = re.search(r'[-+]?\d*\.?\d+', text)
     if match:
@@ -513,13 +549,34 @@ def validate_ledger_table(
             "row_results": row_results,
         }
 
-    # Mode 3: Single-amount Roznamcha / Khata (Date, Description, Folio, Amount)
+    # Mode 3: Single-amount Roznamcha / Khata with Block Arithmetic
+    # Supports:
+    # - Explicit total rows (کل / میزان / Total)
+    # - Roznamcha receipt blocks: opening کیش + entries == blank-desc subtotal
+    # - Expense deductions (خرچ): subtotal - خرچ == closing کیش / blank-desc balance
     amt_idx = col_map["amount"] if col_map["amount"] is not None else (len(columns) - 1 if columns else None)
     desc_idx = col_map["desc"]
+    fol_idx = col_map["folio"]
 
-    row_results = []
-    flagged = []
-    sum_amounts = 0.0
+    def _is_kharch(d: str) -> bool:
+        dl = d.strip().lower()
+        return dl == "خرچ" or dl.startswith("خرچ ") or "کل خرچ" in dl
+
+    def _is_cash(d: str) -> bool:
+        dl = d.strip().lower()
+        return dl in ("کیش", "حاضر کیش", "نقد کیش") or dl.startswith("کیش ")
+
+    row_results: List[Dict[str, Any]] = []
+    flagged: List[int] = []
+
+    block_rows: List[Tuple[int, float]] = []
+    block_sum = 0.0
+    prev_subtotal: Optional[float] = None
+    last_kharch_val: Optional[float] = None
+    just_saw_kharch = False
+    verified_blocks = 0
+    block_errors: List[str] = []
+    total_gross_sum = 0.0
     extracted_total = None
     total_row_idx = None
 
@@ -539,29 +596,175 @@ def validate_ledger_table(
             })
             if parsed_amt is None:
                 flagged.append(idx)
+            just_saw_kharch = False
             continue
 
-        # Check empty or unparseable amount
         if not amt_str or amt_str in ("—", "-"):
             flagged.append(idx)
             row_results.append({
                 "index": idx, "status": "MISSING_AMOUNT", "is_valid": False,
                 "requires_hitl": True, "warning_message": "Missing amount in transaction row."
             })
-        elif parsed_amt is None:
+            just_saw_kharch = False
+            continue
+
+        if is_hallucinated_number_str(amt_str):
+            flagged.append(idx)
+            row_results.append({
+                "index": idx, "status": "HALLUCINATED_AMOUNT", "is_valid": False,
+                "requires_hitl": True, "warning_message": f"Rejected VLM digit hallucination: '{amt_str}'."
+            })
+            just_saw_kharch = False
+            continue
+
+        if parsed_amt is None:
             flagged.append(idx)
             row_results.append({
                 "index": idx, "status": "UNPARSEABLE_AMOUNT", "is_valid": False,
                 "requires_hitl": True, "warning_message": f"Invalid numeric amount: '{amt_str}'."
             })
-        else:
-            sum_amounts += parsed_amt
+            just_saw_kharch = False
+            continue
+
+        # Blank-description row inside Roznamcha (subtotal or post-kharch balance; subtotals never have a Folio)
+        fol_str = str(r[fol_idx] if fol_idx is not None and fol_idx < len(r) else "").strip()
+        has_folio = bool(fol_str and fol_str not in ("—", "-", "Nil"))
+        is_blank_desc = (desc == "" or desc == "—") and not has_folio
+        if is_blank_desc and (just_saw_kharch and prev_subtotal is not None and last_kharch_val is not None):
+            expected_bal = round(prev_subtotal - last_kharch_val, 2)
+            diff = round(abs(expected_bal - parsed_amt), 2)
+            ok = diff <= tolerance or (abs(expected_bal) > 0 and diff / abs(expected_bal) <= relative_tolerance)
+            if ok:
+                verified_blocks += 1
+                row_results.append({
+                    "index": idx, "status": "VERIFIED_BALANCE", "is_valid": True,
+                    "requires_hitl": False, "parsed_amount": parsed_amt,
+                    "warning_message": ""
+                })
+                prev_subtotal = parsed_amt
+                block_rows = [(idx, parsed_amt)]
+                block_sum = parsed_amt
+            else:
+                flagged.append(idx)
+                msg = f"Balance mismatch: {prev_subtotal:,.0f} - {last_kharch_val:,.0f} = {expected_bal:,.0f}, read {parsed_amt:,.0f} (diff {diff:,.0f})."
+                block_errors.append(msg)
+                row_results.append({
+                    "index": idx, "status": "BLOCK_BALANCE_MISMATCH", "is_valid": False,
+                    "requires_hitl": True, "parsed_amount": parsed_amt,
+                    "warning_message": msg,
+                    "suggested_correction": {"row_idx": idx, "column_idx": amt_idx, "suggested_value": f"{expected_bal:g}/-"}
+                })
+                prev_subtotal = parsed_amt
+                block_rows = [(idx, parsed_amt)]
+                block_sum = parsed_amt
+            just_saw_kharch = False
+            last_kharch_val = None
+            continue
+
+        if is_blank_desc and len(block_rows) >= 2:
+            expected_sub = round(block_sum, 2)
+            diff = round(abs(expected_sub - parsed_amt), 2)
+            ok = diff <= tolerance or (parsed_amt > 0 and diff / parsed_amt <= relative_tolerance)
+            if ok:
+                verified_blocks += 1
+                row_results.append({
+                    "index": idx, "status": "VERIFIED_SUBTOTAL", "is_valid": True,
+                    "requires_hitl": False, "parsed_amount": parsed_amt,
+                    "warning_message": ""
+                })
+                prev_subtotal = parsed_amt
+                block_rows = []
+                block_sum = 0.0
+            else:
+                flagged.append(idx)
+                # Try single-row residual localization within the block
+                signed_diff = round(expected_sub - parsed_amt, 2)  # >0 means block_sum is higher than subtotal
+                localized_hint = ""
+                for b_idx, b_val in block_rows:
+                    candidate = round(b_val - signed_diff, 2)
+                    if candidate > 0 and b_idx < len(row_results):
+                        # Check if the adjusted value matches digit-length/prefix plausibility
+                        s_orig = str(int(round(b_val)))
+                        s_cand = str(int(round(candidate)))
+                        if s_orig[0] == s_cand[0] or abs(len(s_orig) - len(s_cand)) <= 1:
+                            localized_hint = f" Possible misread on row {b_idx + 1}: {b_val:,.0f} -> {candidate:,.0f}."
+                            row_results[b_idx]["requires_hitl"] = True
+                            row_results[b_idx]["is_valid"] = False
+                            row_results[b_idx]["status"] = "SUSPECT_ROW"
+                            row_results[b_idx]["warning_message"] = (
+                                f"Block sum differs by {signed_diff:+,.0f}; if this row is {candidate:,.0f}/-, block balances to {parsed_amt:,.0f}/-."
+                            )
+                            row_results[b_idx]["suggested_correction"] = {
+                                "row_idx": b_idx, "column_idx": amt_idx, "suggested_value": f"{candidate:g}/-"
+                            }
+                            if b_idx not in flagged:
+                                flagged.append(b_idx)
+                            break
+
+                msg = f"Subtotal mismatch: sum of {len(block_rows)} rows ({expected_sub:,.0f}) != subtotal ({parsed_amt:,.0f}), diff {diff:,.0f}.{localized_hint}"
+                block_errors.append(msg)
+                row_results.append({
+                    "index": idx, "status": "BLOCK_MATH_MISMATCH", "is_valid": False,
+                    "requires_hitl": True, "parsed_amount": parsed_amt,
+                    "warning_message": msg,
+                    "suggested_correction": {"row_idx": idx, "column_idx": amt_idx, "suggested_value": f"{expected_sub:g}/-"}
+                })
+                prev_subtotal = parsed_amt
+                block_rows = []
+                block_sum = 0.0
+            just_saw_kharch = False
+            continue
+
+        # Expense row (خرچ)
+        if _is_kharch(desc):
+            just_saw_kharch = True
+            last_kharch_val = parsed_amt
             row_results.append({
-                "index": idx, "status": "PARSED_OK", "is_valid": True,
+                "index": idx, "status": "EXPENSE_ROW", "is_valid": True,
                 "requires_hitl": False, "parsed_amount": parsed_amt, "warning_message": ""
             })
+            continue
 
-    sum_amounts = round(sum_amounts, 2)
+        # Closing cash (کیش) immediately following خرچ
+        if _is_cash(desc) and just_saw_kharch and prev_subtotal is not None and last_kharch_val is not None:
+            expected_cash = round(prev_subtotal - last_kharch_val, 2)
+            diff = round(abs(expected_cash - parsed_amt), 2)
+            ok = diff <= tolerance or (abs(expected_cash) > 0 and diff / abs(expected_cash) <= relative_tolerance)
+            if ok:
+                verified_blocks += 1
+                row_results.append({
+                    "index": idx, "status": "VERIFIED_CLOSING_CASH", "is_valid": True,
+                    "requires_hitl": False, "parsed_amount": parsed_amt, "warning_message": ""
+                })
+            else:
+                flagged.append(idx)
+                msg = f"Closing cash mismatch: {prev_subtotal:,.0f} - {last_kharch_val:,.0f} = {expected_cash:,.0f}, read {parsed_amt:,.0f} (diff {diff:,.0f})."
+                block_errors.append(msg)
+                row_results.append({
+                    "index": idx, "status": "BLOCK_CASH_MISMATCH", "is_valid": False,
+                    "requires_hitl": True, "parsed_amount": parsed_amt, "warning_message": msg,
+                    "suggested_correction": {"row_idx": idx, "column_idx": amt_idx, "suggested_value": f"{expected_cash:g}/-"}
+                })
+            # Closing cash also opens the next date block
+            prev_subtotal = None
+            last_kharch_val = None
+            just_saw_kharch = False
+            block_rows = [(idx, parsed_amt)]
+            block_sum = parsed_amt
+            total_gross_sum += parsed_amt
+            continue
+
+        # Regular receipt / expense line item
+        just_saw_kharch = False
+        block_rows.append((idx, parsed_amt))
+        block_sum += parsed_amt
+        total_gross_sum += parsed_amt
+        row_results.append({
+            "index": idx, "status": "PARSED_OK", "is_valid": True,
+            "requires_hitl": False, "parsed_amount": parsed_amt, "warning_message": ""
+        })
+
+    sum_amounts = round(total_gross_sum, 2)
     total_diff = 0.0
     total_valid = True
 
@@ -586,17 +789,20 @@ def validate_ledger_table(
     is_valid = (len(flagged) == 0) and total_valid
     if is_valid:
         status = "ALL_VERIFIED"
-        summary = f"All {len(rows)} rows parsed cleanly. Computed sum: {sum_amounts:,.0f}/-"
-        if extracted_total is not None:
-            summary += f" (matches total row {extracted_total:,.0f}/-)."
+        summary = f"All {len(rows)} rows passed Roznamcha validation"
+        if verified_blocks:
+            summary += f" ({verified_blocks} block checks verified)."
+        else:
+            summary += f". Sum: {sum_amounts:,.0f}/-"
     else:
         status = "NEEDS_REVIEW"
         parts = []
         if flagged:
-            parts.append(f"{len(flagged)}/{len(rows)} rows flagged for review")
-        if not total_valid:
+            parts.append(f"{len(flagged)}/{len(rows)} rows flagged")
+        if block_errors:
+            parts.append(block_errors[0])
+        elif not total_valid:
             parts.append(f"Sum ({sum_amounts:,.0f}) != Total ({extracted_total:,.0f}), diff {total_diff:,.0f}")
-        parts.append(f"Computed sum: {sum_amounts:,.0f}/-")
         summary = " | ".join(parts)
 
     return {
@@ -608,7 +814,77 @@ def validate_ledger_table(
         "sum_of_amounts": sum_amounts,
         "extracted_total": extracted_total,
         "total_diff": total_diff,
+        "verified_blocks": verified_blocks,
         "amount_col_idx": amt_idx,
-        "flagged_rows": sorted(flagged),
+        "flagged_rows": sorted(set(flagged)),
         "row_results": row_results,
     }
+
+
+def solve_block_with_beams(
+    columns: List[str],
+    rows: List[List[Any]],
+    beam_candidates_by_row: Dict[int, List[str]],
+    tolerance: float = 1.0,
+    relative_tolerance: float = 0.01,
+) -> Dict[int, Tuple[str, int]]:
+    """
+    Tests top-K VLM beam candidates on rows within mismatched Roznamcha blocks.
+    Returns {row_idx: (winning_amount_str, beam_rank_1based)} for single-row or
+    pairwise substitutions that strictly reduce flagged rows (preferring 0 flags).
+    """
+    base_res = validate_ledger_table(columns, rows, tolerance=tolerance, relative_tolerance=relative_tolerance)
+    amt_idx = base_res.get("amount_col_idx")
+    if amt_idx is None or base_res.get("is_valid"):
+        return {}
+
+    base_flags = len(base_res.get("flagged_rows", []))
+    base_verified = base_res.get("verified_blocks", 0)
+    best_score = (base_flags, -base_verified)
+    best_patch: Dict[int, Tuple[str, int]] = {}
+
+    def _is_meaningful_improvement(score: Tuple[int, int]) -> bool:
+        # Must strictly reduce flagged rows OR strictly increase verified_blocks without adding flags
+        return score[0] < base_flags or (score[0] == base_flags and score[1] < -base_verified)
+
+    # 1. Try single-row beam substitutions
+    for r_idx, cands in beam_candidates_by_row.items():
+        if r_idx >= len(rows):
+            continue
+        for rank, cand_str in enumerate(cands, start=1):
+            if clean_numeric_string(cand_str) is None:
+                continue
+            trial = [list(r) for r in rows]
+            trial[r_idx][amt_idx] = cand_str
+            res = validate_ledger_table(columns, trial, tolerance=tolerance, relative_tolerance=relative_tolerance)
+            score = (len(res.get("flagged_rows", [])), -res.get("verified_blocks", 0))
+            if _is_meaningful_improvement(score) and score < best_score:
+                best_score = score
+                best_patch = {r_idx: (cand_str, rank)}
+                if score[0] == 0:
+                    return best_patch
+
+    # 2. Try pairwise beam substitutions among top-3 beams if single-row didn't reach 0
+    row_keys = [k for k in beam_candidates_by_row.keys() if k < len(rows)]
+    if len(row_keys) >= 2 and best_score[0] > 0:
+        for i in range(len(row_keys)):
+            for j in range(i + 1, len(row_keys)):
+                r1, r2 = row_keys[i], row_keys[j]
+                for rank1, c1 in enumerate(beam_candidates_by_row[r1][:3], start=1):
+                    if clean_numeric_string(c1) is None:
+                        continue
+                    for rank2, c2 in enumerate(beam_candidates_by_row[r2][:3], start=1):
+                        if clean_numeric_string(c2) is None:
+                            continue
+                        trial = [list(r) for r in rows]
+                        trial[r1][amt_idx] = c1
+                        trial[r2][amt_idx] = c2
+                        res = validate_ledger_table(columns, trial, tolerance=tolerance, relative_tolerance=relative_tolerance)
+                        score = (len(res.get("flagged_rows", [])), -res.get("verified_blocks", 0))
+                        if _is_meaningful_improvement(score) and score < best_score:
+                            best_score = score
+                            best_patch = {r1: (c1, rank1), r2: (c2, rank2)}
+                            if score[0] == 0:
+                                return best_patch
+
+    return best_patch

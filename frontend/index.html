@@ -669,7 +669,8 @@
                     <div class="table-card glass" id="table-card-container">
                         <div class="table-card-header-row" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:0.85rem;">
                             <h3 style="margin:0;">Transcribed Table (Click Any Cell to Edit)</h3>
-                            <div class="hitl-toolbar" style="display:flex; gap:8px; flex-wrap:wrap;">
+                            <div class="hitl-toolbar" style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                                <span id="hitl-dataset-badge" style="font-size:0.78rem; padding:4px 10px; border-radius:999px; background:rgba(30,41,59,0.85); border:1px solid rgba(148,163,184,0.3); color:#cbd5e1;" title="Saved HITL pages for ./ledger_page_adapter training">📚 HITL Pages: --/30</span>
                                 <button type="button" id="btn-revalidate-math" class="btn-ctrl" onclick="revalidateLedgerTable()">🔄 Re-validate Math</button>
                                 <button type="button" id="btn-apply-fix" class="btn-ctrl hidden" style="border-color:#f59e0b; color:#fbbf24;" onclick="applySuggestedFix()">✨ Apply Suggested Fix</button>
                                 <button type="button" id="btn-save-hitl" class="btn-primary" style="padding:6px 14px; font-size:0.82rem; background:#059669;" onclick="saveHitlCorrections()">💾 Save HITL Corrections</button>
@@ -721,6 +722,6 @@
         </main>
     </div>
 
-    <script src="script.js?v=20261130_hitl_v1"></script>
+    <script src="script.js?v=20261203_v2"></script>
 </body>
 </html>
