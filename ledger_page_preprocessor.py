@@ -29,80 +29,6 @@ def load_canonical_rgb(image_path: str) -> Image.Image:
         return transposed.convert("RGB")
 
 
-def deskew_ledger_image(
-    image_path: str,
-    temp_dir: str,
-    max_angle_deg: float = 6.0,
-) -> Dict[str, Any]:
-    """
-    Estimates dominant horizontal ruling tilt via HoughLinesP on horizontal
-    morphology and rotates the canonical page straight if |angle| >= 0.35 deg.
-    Returns paths & metadata; caller cleans up temp_paths.
-    """
-    canonical = load_canonical_rgb(image_path)
-    w, h = canonical.size
-    img_np = np.array(canonical)
-
-    work_w = 640
-    work_h = max(64, int(round(h * (work_w / float(w)))))
-    work_np = cv2.resize(img_np, (work_w, work_h), interpolation=cv2.INTER_AREA if w > work_w else cv2.INTER_LINEAR)
-    gray = cv2.cvtColor(work_np, cv2.COLOR_RGB2GRAY)
-    bw = cv2.adaptiveThreshold(~gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY, 15, -2)
-    bw_d = cv2.dilate(bw, np.ones((2, 1), np.uint8), iterations=1)
-    h_morph = cv2.morphologyEx(
-        bw_d, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(20, work_w // 24), 1))
-    )
-
-    lines = cv2.HoughLinesP(
-        h_morph, 1, np.pi / 720.0, threshold=max(40, work_w // 8),
-        minLineLength=max(60, work_w // 4), maxLineGap=25
-    )
-
-    angle_deg = 0.0
-    if lines is not None and lines.size >= 4:
-        angles = []
-        weights = []
-        for x1, y1, x2, y2 in lines.reshape(-1, 4):
-            dx = float(x2 - x1)
-            dy = float(y2 - y1)
-            if abs(dx) < 1e-3:
-                continue
-            deg = math.degrees(math.atan2(dy, dx))
-            if abs(deg) <= max_angle_deg:
-                angles.append(deg)
-                weights.append(math.hypot(dx, dy))
-        if angles:
-            order = np.argsort(angles)
-            sorted_a = np.array(angles)[order]
-            sorted_w = np.array(weights)[order]
-            cum_w = np.cumsum(sorted_w)
-            med_idx = int(np.searchsorted(cum_w, 0.5 * cum_w[-1]))
-            angle_deg = float(sorted_a[min(med_idx, len(sorted_a) - 1)])
-
-    if abs(angle_deg) < 0.35:
-        return {
-            "deskewed_path": image_path,
-            "was_deskewed": False,
-            "angle_deg": round(angle_deg, 3),
-            "temp_paths": [],
-        }
-
-    mat = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle_deg, 1.0)
-    rotated = cv2.warpAffine(
-        img_np, mat, (w, h),
-        flags=cv2.INTER_CUBIC,
-        borderMode=cv2.BORDER_REPLICATE,
-    )
-    out_path = os.path.join(temp_dir, f"deskew_{uuid.uuid4().hex[:8]}.png")
-    Image.fromarray(rotated).save(out_path, format="PNG")
-    return {
-        "deskewed_path": out_path,
-        "was_deskewed": True,
-        "angle_deg": round(angle_deg, 3),
-        "temp_paths": [out_path],
-    }
-
-
 def detect_horizontal_rulings(img_np: np.ndarray) -> Tuple[List[int], Optional[Tuple[int, int]]]:
     """
     Scale-invariant horizontal notebook ruling & printed header detector.
@@ -270,7 +196,8 @@ def split_tall_ledger_image(
     rulings, header_bounds = detect_horizontal_rulings(img_np)
     col_bounds = detect_vertical_columns(img_np)
 
-    should_split = (h > height_threshold) or ((h / max(w, 1)) >= aspect_threshold) or (len(rulings) >= ruling_threshold)
+    # Scale-invariant split check: never split normal 4:3 high-MP phone photos solely due to pixel height
+    should_split = ((h / max(w, 1)) >= aspect_threshold) or (len(rulings) >= ruling_threshold)
     if not should_split or len(rulings) < 6:
         return {
             "is_split": False,
@@ -290,16 +217,10 @@ def split_tall_ledger_image(
     else:
         split_y = int(mid_target)
 
-    # Give 2-row overlap so boundary rows are never clipped and merge deduplication has strong anchors
+    # Give 1-ruling overlap so a row sitting near the cut isn't clipped
     split_idx = rulings.index(split_y) if split_y in rulings else -1
-    if split_idx != -1:
-        p1_end_idx = min(len(rulings) - 1, split_idx + 1)
-        p2_start_idx = max(0, split_idx - 2)
-        part1_bottom = min(h, rulings[p1_end_idx] + 8)
-        part2_top = max(0, rulings[p2_start_idx] - 8)
-    else:
-        part1_bottom = min(h, split_y + 40)
-        part2_top = max(0, split_y - 60)
+    part1_bottom = rulings[split_idx + 1] + 6 if (split_idx != -1 and split_idx + 1 < len(rulings)) else min(h, split_y + 28)
+    part2_top = max(0, (rulings[split_idx - 1] - 6) if (split_idx > 0) else (split_y - 28))
 
     part1_img = canonical.crop((0, 0, w, part1_bottom))
     part2_body = canonical.crop((0, part2_top, w, h))
@@ -375,82 +296,6 @@ def extract_amount_crop_for_row(
         crop = crop.resize((crop.width * 2, crop.height * 2), Image.Resampling.LANCZOS)
 
     out_path = os.path.join(temp_dir, f"amt_crop_{row_idx}_{uuid.uuid4().hex[:6]}.png")
-    crop.save(out_path, format="PNG")
-    return out_path
-
-
-def extract_full_row_crop_for_row(
-    canonical_img: Image.Image,
-    rulings: List[int],
-    header_bounds: Optional[Tuple[int, int]],
-    row_idx: int,
-    total_rows: int,
-    temp_dir: str,
-    active_bands: Optional[List[Tuple[int, int]]] = None,
-) -> Optional[str]:
-    """
-    Extracts a high-resolution FULL-WIDTH horizontal row strip (0..W) for a flagged
-    row index using ink-active ruling bands (skipping blank notebook lines at top/bottom)
-    with proportional fallback.
-    """
-    w, h = canonical_img.size
-
-    if active_bands is None:
-        img_np = np.array(canonical_img)
-        body_top = (header_bounds[1] - int(h * 0.005)) if header_bounds else 0
-        body_rulings = [y for y in rulings if y >= body_top]
-        if header_bounds and (not body_rulings or body_rulings[0] - header_bounds[1] > int(w * 0.025)):
-            body_rulings = [max(0, header_bounds[1] - int(w * 0.008))] + body_rulings
-        elif not header_bounds and body_rulings and body_rulings[0] > int(w * 0.06):
-            body_rulings = [0] + body_rulings
-        if not body_rulings or h - body_rulings[-1] > int(w * 0.025):
-            body_rulings = body_rulings + [h]
-        body_rulings = _subdivide_missing_rulings(body_rulings, h)
-
-        # Shadow-immune ink mask across leftmost 42% (Amount/Folio zone) to skip empty ruled lines
-        gray = cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY)
-        bg = cv2.medianBlur(gray, 31)
-        ink = cv2.subtract(bg, gray) > 36
-        active_bands = []
-        amt_x2 = int(w * 0.42)
-        for i in range(len(body_rulings) - 1):
-            ry1, ry2 = body_rulings[i], body_rulings[i + 1]
-            rh = ry2 - ry1
-            if rh < int(w * 0.018):
-                continue
-            iy1 = min(h - 2, int(round(ry1 + rh * 0.16)))
-            iy2 = max(iy1 + 2, int(round(ry2 - rh * 0.14)))
-            if float(ink[iy1:iy2, int(w * 0.04):amt_x2].mean()) > 0.014:
-                active_bands.append((ry1, ry2))
-
-    if len(active_bands) > 0 and row_idx < len(active_bands) and abs(len(active_bands) - total_rows) <= max(4, total_rows // 3):
-        y1, y2 = active_bands[row_idx]
-    elif len(active_bands) >= 2:
-        # Proportional mapping across active span (top-of-first-ink to bottom-of-last-ink)
-        span_top = active_bands[0][0]
-        span_bot = active_bands[-1][1]
-        step = (span_bot - span_top) / max(1, total_rows)
-        y1 = int(span_top + row_idx * step)
-        y2 = int(span_top + (row_idx + 1) * step)
-    else:
-        body_top = header_bounds[1] if header_bounds else int(h * 0.12)
-        step = (int(h * 0.96) - body_top) / max(1, total_rows)
-        y1 = int(body_top + row_idx * step)
-        y2 = int(body_top + (row_idx + 1) * step)
-
-    row_h = max(12, y2 - y1)
-    pad_y = max(6, int(round(row_h * 0.12)))
-    crop_y1 = max(0, y1 - pad_y)
-    crop_y2 = min(h, y2 + pad_y)
-    if crop_y2 <= crop_y1 + 6:
-        return None
-
-    crop = canonical_img.crop((0, crop_y1, w, crop_y2))
-    if crop.height < 112:
-        scale = 2
-        crop = crop.resize((crop.width * scale, crop.height * scale), Image.Resampling.LANCZOS)
-
-    out_path = os.path.join(temp_dir, f"row_strip_{row_idx}_{uuid.uuid4().hex[:6]}.png")
     crop.save(out_path, format="PNG")
     return out_path
 

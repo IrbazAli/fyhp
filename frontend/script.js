@@ -427,7 +427,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 rows: rows.map(r => [...r]),
                 originalRows: rows.map(r => [...r]),
                 imageUrl: data.image_url || '',
-                validation: data.validation || null
+                validation: data.validation || null,
+                keptDangerRows: new Set()
             };
 
             renderLedgerTableAndValidation(currentTableData.columns, currentTableData.rows, currentTableData.validation);
@@ -478,14 +479,6 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!raw) return '<span class="empty-dash">—</span>';
         const s = String(raw).trim();
         if (s === '' || s === '-' || s === '—') return '<span class="empty-dash">—</span>';
-        if (s.includes('+') || s.includes('=')) {
-            return `<span class="amount-val">${s}</span>`;
-        }
-        const numStr = s.replace(/[\/\-=]/g, '').replace(/,/g, '').trim();
-        const num = Number(numStr);
-        if (numStr !== '' && !Number.isNaN(num) && /^\d+(?:\.\d+)?$/.test(numStr)) {
-            return `<span class="amount-val">${num.toLocaleString('en-US')}/-</span>`;
-        }
         return `<span class="amount-val">${s}</span>`;
     }
 
@@ -512,12 +505,23 @@ document.addEventListener('DOMContentLoaded', () => {
         thead.appendChild(headerTr);
 
         // Build Table Body (restores past badge display + notranslate while keeping HITL editing)
+        const keptSet = currentTableData.keptDangerRows || new Set();
         tbody.innerHTML = '';
         rows.forEach((rowCells, rowIdx) => {
             const tr = document.createElement('tr');
             const isFlagged = flaggedSet.has(rowIdx);
             const rowRes = rowResults[rowIdx] || {};
-            if (isFlagged) {
+            const isDangerType = (
+                rowRes.severity === 'danger' ||
+                rowRes.status === 'FOLIO_WITHOUT_DESC' ||
+                rowRes.status === 'DUPLICATE_ROW_SUSPECT'
+            );
+            const isDangerActive = isDangerType && !keptSet.has(rowIdx);
+
+            if (isDangerActive) {
+                tr.classList.add('hitl-danger-row');
+                if (rowRes.warning_message) tr.title = rowRes.warning_message;
+            } else if (isFlagged && !keptSet.has(rowIdx)) {
                 tr.classList.add('hitl-flagged-row');
                 if (rowRes.warning_message) tr.title = rowRes.warning_message;
             }
@@ -586,7 +590,23 @@ document.addEventListener('DOMContentLoaded', () => {
             else if (role === 'DAY_PAID_DEDUCTION') roleBadge = '<span style="color:#f59e0b;">− خرچ / ادائیگی</span>';
             else if (role === 'DAY_NET_BALANCE') roleBadge = '<span style="color:#34d399;">= بقایا / صافی</span>';
 
-            if (isFlagged) {
+            if (isDangerActive) {
+                auditTd.innerHTML =
+                    `<div style="display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap;">` +
+                        `<span style="color:#f87171; font-weight:800;">⛔ Invalid Row</span>` +
+                        `<span class="row-decision-actions">` +
+                            `<button type="button" class="btn-row-keep" title="Keep this row" onclick="keepDangerRow(${rowIdx})">✓</button>` +
+                            `<button type="button" class="btn-row-cancel" title="Cancel / Remove this row" onclick="cancelDangerRow(${rowIdx})">✕</button>` +
+                        `</span>` +
+                    `</div>` +
+                    (rowRes.warning_message ? `<span class="hitl-row-warning">${rowRes.warning_message}</span>` : '');
+            } else if (isDangerType && keptSet.has(rowIdx)) {
+                auditTd.innerHTML =
+                    `<div style="display:flex; align-items:center; justify-content:space-between; gap:6px;">` +
+                        `<span style="color:#34d399; font-weight:600;">✓ Kept</span>` +
+                        `<button type="button" class="btn-row-cancel" style="width:20px; height:20px; font-size:0.72rem;" title="Cancel / Remove this row" onclick="cancelDangerRow(${rowIdx})">✕</button>` +
+                    `</div>`;
+            } else if (isFlagged) {
                 auditTd.innerHTML = `<span style="color:#fbbf24; font-weight:700;">⚠️ Review</span>` +
                     (roleBadge ? `<div style="font-size:0.72rem; margin-top:2px;">${roleBadge}</div>` : '') +
                     (rowRes.warning_message ? `<span class="hitl-row-warning">${rowRes.warning_message}</span>` : '');
@@ -599,6 +619,31 @@ document.addEventListener('DOMContentLoaded', () => {
             tbody.appendChild(tr);
         });
     }
+
+    window.keepDangerRow = function(rowIdx) {
+        if (!currentTableData) return;
+        if (!currentTableData.keptDangerRows) currentTableData.keptDangerRows = new Set();
+        currentTableData.keptDangerRows.add(rowIdx);
+        renderLedgerTableAndValidation(currentTableData.columns, currentTableData.rows, currentTableData.validation);
+    };
+
+    window.cancelDangerRow = async function(rowIdx) {
+        if (!currentTableData || !Array.isArray(currentTableData.rows)) return;
+        if (rowIdx < 0 || rowIdx >= currentTableData.rows.length) return;
+        currentTableData.rows.splice(rowIdx, 1);
+        if (Array.isArray(currentTableData.originalRows) && rowIdx < currentTableData.originalRows.length) {
+            currentTableData.originalRows.splice(rowIdx, 1);
+        }
+        if (currentTableData.keptDangerRows) {
+            const updated = new Set();
+            currentTableData.keptDangerRows.forEach(idx => {
+                if (idx < rowIdx) updated.add(idx);
+                else if (idx > rowIdx) updated.add(idx - 1);
+            });
+            currentTableData.keptDangerRows = updated;
+        }
+        await window.revalidateLedgerTable();
+    };
 
     window.revalidateLedgerTable = async function() {
         if (!currentTableData || !currentTableData.columns) return;

@@ -708,17 +708,25 @@ def validate_ledger_table(
                 or (block_sum > 0 and parsed_amt < block_sum * 0.45 and next_is_named_entry)
             )
             if is_missing_name_guard:
-                # Regular credit entry whose description/name was missed by VLM
+                # Empty description with Folio data is a cropping/extraction artifact -> danger row (tick/cross UI)
                 flagged.append(idx)
                 block_rows.append((idx, parsed_amt))
                 block_sum += parsed_amt
                 total_gross_fallback += parsed_amt
                 total_credit_sum += parsed_amt
-                row_results.append({
-                    "index": idx, "status": "MISSING_DESCRIPTION", "row_role": "CREDIT_ENTRY",
-                    "is_valid": False, "requires_hitl": True, "parsed_amount": parsed_amt,
-                    "warning_message": "Transaction row requires a name/description (only summary rows may leave it blank)."
-                })
+                if has_folio:
+                    row_results.append({
+                        "index": idx, "status": "FOLIO_WITHOUT_DESC", "severity": "danger",
+                        "row_role": "CREDIT_ENTRY", "is_valid": False, "requires_hitl": True,
+                        "parsed_amount": parsed_amt,
+                        "warning_message": "Empty description cannot have a Folio (cropping issue) — Keep (✓) or Cancel (✕) this row."
+                    })
+                else:
+                    row_results.append({
+                        "index": idx, "status": "MISSING_DESCRIPTION", "row_role": "CREDIT_ENTRY",
+                        "is_valid": False, "requires_hitl": True, "parsed_amount": parsed_amt,
+                        "warning_message": "Transaction row requires a name/description (only summary rows may leave it blank)."
+                    })
                 continue
 
             # Genuine 1st blank-description row after >=1 named entries -> DAY_GROSS_CREDIT
@@ -736,25 +744,66 @@ def validate_ledger_table(
                 flagged.append(idx)
                 signed_diff = round(expected_sub - parsed_amt, 2)
                 localized_hint = ""
-                for b_idx, b_val in block_rows:
-                    candidate = round(b_val - signed_diff, 2)
-                    if candidate > 0 and b_idx < len(row_results):
-                        s_orig = str(int(round(b_val)))
-                        s_cand = str(int(round(candidate)))
-                        if s_orig[0] == s_cand[0] or abs(len(s_orig) - len(s_cand)) <= 1:
-                            localized_hint = f" Possible misread on row {b_idx + 1}: {b_val:,.0f} -> {candidate:,.0f}."
-                            row_results[b_idx]["requires_hitl"] = True
-                            row_results[b_idx]["is_valid"] = False
-                            row_results[b_idx]["status"] = "SUSPECT_ROW"
-                            row_results[b_idx]["warning_message"] = (
-                                f"Block sum differs by {signed_diff:+,.0f}; if this row is {candidate:,.0f}/-, block balances to {parsed_amt:,.0f}/-."
-                            )
-                            row_results[b_idx]["suggested_correction"] = {
-                                "row_idx": b_idx, "column_idx": amt_idx, "suggested_value": f"{candidate:g}/-"
-                            }
-                            if b_idx not in flagged:
-                                flagged.append(b_idx)
-                            break
+                dup_found = False
+
+                # First check if excess (+signed_diff) equals a FOLIO_WITHOUT_DESC or duplicated amount row
+                if signed_diff > 0:
+                    amt_counts: Dict[float, List[int]] = {}
+                    for b_idx, b_val in block_rows:
+                        key_v = round(b_val, 2)
+                        amt_counts.setdefault(key_v, []).append(b_idx)
+
+                    dup_target_idx: Optional[int] = None
+                    for b_idx, b_val in block_rows:
+                        if abs(b_val - signed_diff) <= tolerance and b_idx < len(row_results):
+                            if row_results[b_idx].get("status") == "FOLIO_WITHOUT_DESC":
+                                dup_target_idx = b_idx
+                                break
+                    if dup_target_idx is None:
+                        for key_v, idxs_list in amt_counts.items():
+                            if len(idxs_list) >= 2 and abs(key_v - signed_diff) <= tolerance:
+                                # Prefer flagging the copy with missing description or the second copy
+                                dup_target_idx = idxs_list[-1]
+                                for cand_i in idxs_list:
+                                    if cand_i < len(row_results) and row_results[cand_i].get("status") in ("FOLIO_WITHOUT_DESC", "MISSING_DESCRIPTION"):
+                                        dup_target_idx = cand_i
+                                        break
+                                break
+
+                    if dup_target_idx is not None and dup_target_idx < len(row_results):
+                        dup_found = True
+                        localized_hint = f" Likely extra/duplicate row {dup_target_idx + 1} (+{signed_diff:,.0f}/-) — click ✕ to cancel it."
+                        row_results[dup_target_idx]["requires_hitl"] = True
+                        row_results[dup_target_idx]["is_valid"] = False
+                        row_results[dup_target_idx]["severity"] = "danger"
+                        if row_results[dup_target_idx].get("status") != "FOLIO_WITHOUT_DESC":
+                            row_results[dup_target_idx]["status"] = "DUPLICATE_ROW_SUSPECT"
+                        row_results[dup_target_idx]["warning_message"] = (
+                            f"Extra/duplicate row (+{signed_diff:,.0f}/-) causes block mismatch — Keep (✓) or Cancel (✕) this row."
+                        )
+                        if dup_target_idx not in flagged:
+                            flagged.append(dup_target_idx)
+
+                if not dup_found:
+                    for b_idx, b_val in block_rows:
+                        candidate = round(b_val - signed_diff, 2)
+                        if candidate > 0 and b_idx < len(row_results):
+                            s_orig = str(int(round(b_val)))
+                            s_cand = str(int(round(candidate)))
+                            if s_orig[0] == s_cand[0] or abs(len(s_orig) - len(s_cand)) <= 1:
+                                localized_hint = f" Possible misread on row {b_idx + 1}: {b_val:,.0f} -> {candidate:,.0f}."
+                                row_results[b_idx]["requires_hitl"] = True
+                                row_results[b_idx]["is_valid"] = False
+                                row_results[b_idx]["status"] = "SUSPECT_ROW"
+                                row_results[b_idx]["warning_message"] = (
+                                    f"Block sum differs by {signed_diff:+,.0f}; if this row is {candidate:,.0f}/-, block balances to {parsed_amt:,.0f}/-."
+                                )
+                                row_results[b_idx]["suggested_correction"] = {
+                                    "row_idx": b_idx, "column_idx": amt_idx, "suggested_value": f"{candidate:g}/-"
+                                }
+                                if b_idx not in flagged:
+                                    flagged.append(b_idx)
+                                break
 
                 msg = f"Day credit subtotal mismatch: sum of {len(block_rows)} rows ({expected_sub:,.0f}) != total ({parsed_amt:,.0f}), diff {diff:,.0f}.{localized_hint}"
                 block_errors.append(msg)

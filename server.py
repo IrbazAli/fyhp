@@ -16,13 +16,20 @@ import re
 import uuid
 import hashlib
 import contextlib
+from typing import Optional
 from datetime import datetime, timezone
 from flask import Flask, request, jsonify, send_from_directory
 from werkzeug.utils import secure_filename
 from PIL import Image
 
 import torch
-from transformers import Qwen2_5_VLForConditionalGeneration, AutoProcessor, BitsAndBytesConfig
+from transformers import (
+    Qwen2_5_VLForConditionalGeneration,
+    AutoProcessor,
+    BitsAndBytesConfig,
+    LogitsProcessor,
+    LogitsProcessorList,
+)
 from qwen_vl_utils import process_vision_info
 
 from math_engine import validate_ledger_table, clean_numeric_string, solve_block_with_beams, is_hallucinated_number_str
@@ -124,7 +131,7 @@ def _build_ledger_prompt(context_date: str = "") -> str:
         "RULES:\n"
         "1. Anchor every object on its leftmost 'رقم روپیہ' (Amount) first, then align 'صفحہ', 'تفصیل آمدن', and 'تاریخ' on that exact same ruled line.\n"
         "2. LONG CLOSING DASH (— / -): A long horizontal dash at the end of any cell marks the end of that entry — ignore it (never read it as a digit, dot, or minus sign).\n"
-        "3. STRICT URDU & DITTO MARKS (//): Transcribe 'تفصیل آمدن' strictly in original handwritten Urdu Nastaliq (never translate to English). Output \"//\" only when literal '//' marks are written; output \"\" on blank total/summary rows.\n"
+        "3. STRICT URDU & DITTO MARKS (//): Transcribe 'تفصیل آمدن' strictly in original handwritten Urdu Nastaliq (never translate to English). Whenever faint double-slash '//' or quote ',,' ditto marks appear under a name, MUST output \"//\" (never output \"\" if ditto marks are visible). Output \"\" ONLY on truly blank total/summary rows.\n"
         "4. FOLIO ('صفحہ'): Narrow middle column (page number, 'Nil', or \"\"). Never put rupee amounts in 'صفحہ'.\n"
         "5. IGNORE MARGIN SCRATCHPAD: Rough vertical calculations inside the right 'تاریخ' margin are NOT table rows.\n\n"
         "Output valid JSON only with this exact key order:\n"
@@ -198,6 +205,154 @@ def _use_adapter_ctx(model, adapter_name: str = "default"):
             model.set_adapter(prev_active)
 
 
+_COLUMN_DISALLOWED_MASK_CACHE = {}
+
+
+def _get_column_allowed_masks(tokenizer) -> dict:
+    """Builds and caches per-column allowed token ID sets for LM-level constrained decoding."""
+    cache_key = id(tokenizer)
+    if cache_key in _COLUMN_DISALLOWED_MASK_CACHE:
+        return _COLUMN_DISALLOWED_MASK_CACHE[cache_key]
+
+    vocab_size = getattr(tokenizer, "vocab_size", len(tokenizer))
+    total_vocab = max(vocab_size, len(tokenizer))
+    masks = {
+        "amount": torch.zeros(total_vocab, dtype=torch.bool),
+        "folio": torch.zeros(total_vocab, dtype=torch.bool),
+        "date": torch.zeros(total_vocab, dtype=torch.bool),
+        "desc": torch.zeros(total_vocab, dtype=torch.bool),
+    }
+
+    delim_re = re.compile(r'^[\s,}\]]*$')
+    amt_re = re.compile(r'^[0-9۰-۹٠-٩+,./=\-\s]*$')
+    date_re = re.compile(r'^[0-9۰-۹٠-٩/\-.\s]*$')
+    fol_re = re.compile(r'^(?:[0-9۰-۹٠-٩/\s]|Nil|NIL|nil|N/L|N/A|Ni|il|N)*$')
+    desc_re = re.compile(r'^[\u0600-\u06FF0-9۰-۹٠-٩/\s\-+().،۔]*$')
+    bs = chr(92)
+
+    for tid in range(len(tokenizer)):
+        s = tokenizer.decode([tid], skip_special_tokens=False)
+        if not s or "<|" in s:
+            continue
+        if '"' in s:
+            val_part, rest = s.split('"', 1)
+            if not delim_re.match(rest):
+                continue
+        else:
+            val_part = s
+        if "\n" in val_part or "\r" in val_part or "{" in val_part or "}" in val_part or bs in val_part:
+            continue
+        if amt_re.match(val_part):
+            masks["amount"][tid] = True
+        if date_re.match(val_part):
+            masks["date"][tid] = True
+        if fol_re.match(val_part):
+            masks["folio"][tid] = True
+        if desc_re.match(val_part):
+            masks["desc"][tid] = True
+
+    # Ensure bare closing quote '"' is always unmasked in every column
+    for q_tid in tokenizer.encode('"', add_special_tokens=False):
+        for m in masks.values():
+            m[q_tid] = True
+
+    _COLUMN_DISALLOWED_MASK_CACHE[cache_key] = masks
+    return masks
+
+
+def _detect_active_json_field(gen_text: str) -> str:
+    """
+    Lightweight JSON string scanner: returns 'amount' | 'folio' | 'desc' | 'date'
+    if the LM decoder is currently inside that field's string value, else None.
+    """
+    in_str = False
+    escape = False
+    expect_val = False
+    last_key = ""
+    buf = []
+
+    for ch in gen_text:
+        if escape:
+            if in_str:
+                buf.append(ch)
+            escape = False
+            continue
+        if ch == "\\":
+            escape = True
+            if in_str:
+                buf.append(ch)
+            continue
+        if ch == '"':
+            if not in_str:
+                in_str = True
+                buf = []
+            else:
+                in_str = False
+                token = "".join(buf)
+                if expect_val:
+                    expect_val = False
+                else:
+                    last_key = token
+        elif in_str:
+            buf.append(ch)
+        else:
+            if ch == ":":
+                expect_val = True
+            elif ch in (",", "{", "}", "[", "]"):
+                expect_val = False
+
+    if not in_str or not expect_val:
+        return ""
+
+    mapped = _map_key_to_standard(last_key)
+    if mapped == "رقم روپیہ (Amount Rs)":
+        return "amount"
+    if mapped == "صفحہ (Folio)":
+        return "folio"
+    if mapped == "تاریخ (Date)":
+        return "date"
+    if mapped == "تفصیل آمدن (Description / Particulars)":
+        return "desc"
+    return ""
+
+
+class LedgerColumnLogitsProcessor(LogitsProcessor):
+    """
+    LM-side token constraint (ViT untouched): restricts generated value tokens per
+    JSON column (Amount=digits/ops, Folio=Nil/digits, Date=digits/date-seps, Desc=Urdu).
+    """
+
+    def __init__(self, tokenizer, prompt_len: int):
+        self.tokenizer = tokenizer
+        self.prompt_len = prompt_len
+        self.cpu_masks = _get_column_allowed_masks(tokenizer)
+        self.device_masks = {}
+
+    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
+        for b in range(input_ids.shape[0]):
+            gen_ids = input_ids[b, self.prompt_len:]
+            if gen_ids.numel() == 0:
+                continue
+            gen_text = self.tokenizer.decode(gen_ids, skip_special_tokens=True)
+            field = _detect_active_json_field(gen_text)
+            if not field:
+                continue
+            key = (field, scores.device, scores.shape[-1])
+            disallowed = self.device_masks.get(key)
+            if disallowed is None:
+                m = self.cpu_masks[field]
+                if m.numel() < scores.shape[-1]:
+                    padded = torch.zeros(scores.shape[-1], dtype=torch.bool)
+                    padded[:m.numel()] = m
+                    m = padded
+                elif m.numel() > scores.shape[-1]:
+                    m = m[:scores.shape[-1]]
+                disallowed = (~m).to(scores.device)
+                self.device_masks[key] = disallowed
+            scores[b] = scores[b].masked_fill(disallowed, float("-inf"))
+        return scores
+
+
 def _run_single_page_vlm(
     image_path: str,
     context_date: str = "",
@@ -241,6 +396,9 @@ def _run_single_page_vlm(
     else:
         ctx = contextlib.nullcontext()
 
+    prompt_len = inputs["input_ids"].shape[1]
+    logits_processors = LogitsProcessorList([LedgerColumnLogitsProcessor(processor.tokenizer, prompt_len)])
+
     with GPU_GENERATION_LOCK:
         with ctx:
             with torch.inference_mode():
@@ -248,7 +406,8 @@ def _run_single_page_vlm(
                     **inputs,
                     max_new_tokens=2048,
                     do_sample=False,
-                    repetition_penalty=1.03
+                    repetition_penalty=1.03,
+                    logits_processor=logits_processors,
                 )
 
     generated_ids_trimmed = [
@@ -294,33 +453,55 @@ def _normalize_entry_dict(entry) -> dict:
 
 
 def _merge_split_entries(p1_entries: list, p2_entries: list) -> list:
-    """Merges Part 1 and Part 2 entries and removes boundary overlap duplicates."""
+    """
+    Merges Part 1 and Part 2 entries and deduplicates boundary overlap rows.
+    Matches seam rows across the 2-row overlap by Amount (even if Part 1's bottom
+    cut edge had a blank or misread Description) and merges into one complete row.
+    """
     if not p1_entries:
         return list(p2_entries)
     if not p2_entries:
         return list(p1_entries)
 
-    norm_p1 = [_normalize_entry_dict(e) for e in p1_entries]
+    merged_p1 = [_normalize_entry_dict(e) for e in p1_entries]
     norm_p2 = [_normalize_entry_dict(e) for e in p2_entries]
 
-    # Check if first 1-3 rows of Part 2 duplicate tail rows of Part 1 (from 2-row overlap)
+    tail_start = max(0, len(merged_p1) - 3)
+    used_tail_indices = set()
     drop_prefix = 0
-    tail_sigs = set()
-    for e in norm_p1[-3:]:
-        amt = clean_numeric_string(e["رقم روپیہ (Amount Rs)"])
-        desc = e["تفصیل آمدن (Description / Particulars)"]
-        if amt is not None:
-            tail_sigs.add((amt, desc))
 
     for idx in range(min(3, len(norm_p2))):
-        amt = clean_numeric_string(norm_p2[idx]["رقم روپیہ (Amount Rs)"])
-        desc = norm_p2[idx]["تفصیل آمدن (Description / Particulars)"]
-        if (amt, desc) in tail_sigs and amt is not None:
+        e2 = norm_p2[idx]
+        amt2 = clean_numeric_string(e2["رقم روپیہ (Amount Rs)"])
+        if amt2 is None:
+            if drop_prefix > 0:
+                break
+            continue
+
+        matched_t_idx = None
+        for t_idx in range(tail_start, len(merged_p1)):
+            if t_idx in used_tail_indices:
+                continue
+            amt1 = clean_numeric_string(merged_p1[t_idx]["رقم روپیہ (Amount Rs)"])
+            if amt1 is not None and amt1 == amt2:
+                matched_t_idx = t_idx
+                break
+
+        if matched_t_idx is not None:
+            used_tail_indices.add(matched_t_idx)
+            e1 = merged_p1[matched_t_idx]
+            # Prefer Part 2's Description when non-empty (Part 1's bottom edge is prone to clipping)
+            if e2["تفصیل آمدن (Description / Particulars)"]:
+                e1["تفصیل آمدن (Description / Particulars)"] = e2["تفصیل آمدن (Description / Particulars)"]
+            if not e1["تاریخ (Date)"] and e2["تاریخ (Date)"]:
+                e1["تاریخ (Date)"] = e2["تاریخ (Date)"]
+            if not e1["صفحہ (Folio)"] and e2["صفحہ (Folio)"]:
+                e1["صفحہ (Folio)"] = e2["صفحہ (Folio)"]
             drop_prefix = idx + 1
         elif drop_prefix > 0:
             break
 
-    return list(p1_entries) + list(p2_entries[drop_prefix:])
+    return merged_p1 + norm_p2[drop_prefix:]
 
 
 def _resolve_and_format_rows(raw_entries: list) -> list:
@@ -355,6 +536,34 @@ def _resolve_and_format_rows(raw_entries: list) -> list:
     prev_desc = ""
     prev_folio = ""
 
+    # Layer 2: Strict per-column deterministic sanitizers (raw_json stays unmodified)
+    _num_trans = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+    def _to_ascii_digits(s: str) -> str:
+        return str(s or "").translate(_num_trans)
+
+    def _is_date_pattern(s: str) -> Optional[str]:
+        s_ascii = _to_ascii_digits(s).strip()
+        m = re.fullmatch(r'(\d{1,2})\s*[-/]\s*(\d{1,2})(?:\s*[-/]\s*(\d{2,4}))?', s_ascii)
+        if not m:
+            return None
+        d, mo = int(m.group(1)), int(m.group(2))
+        if 1 <= d <= 31 and 1 <= mo <= 12:
+            return re.sub(r'\s+', '', s_ascii)
+        return None
+
+    def _sanitize_amount_cell(raw_s: str) -> str:
+        s = _to_ascii_digits(_strip_closing_dash(raw_s)).replace(",", "").strip()
+        if not s or is_hallucinated_number_str(s):
+            return ""
+        # Date strings (e.g. 1/2/18 or 1-12) do not belong in Amount
+        if _is_date_pattern(s) is not None and "+" not in s and "=" not in s:
+            return ""
+        # Accept pure numbers or arithmetic expressions (e.g., 50+50, 70+, 40+80=120)
+        if re.fullmatch(r'\d+(?:\.\d+)?(?:\s*\+\s*\d+(?:\.\d+)?)*(?:\s*\+?|\s*=\s*\d+(?:\.\d+)?)?', s):
+            return re.sub(r'\s+', '', s)
+        return ""
+
     for entry in raw_entries:
         norm = _normalize_entry_dict(entry)
         date_val = _strip_closing_dash(norm["تاریخ (Date)"])
@@ -363,33 +572,51 @@ def _resolve_and_format_rows(raw_entries: list) -> list:
         amt_val = _strip_closing_dash(norm["رقم روپیہ (Amount Rs)"])
         repaired_bleed = False
 
-        # Column bleed guard: Urdu words must never remain in Date; move to Description if empty
+        # Rescue Urdu text bleeding into Date column if Description is empty
         if date_val and re.search(r'[\u0600-\u06FF]', date_val):
             if not desc_val or is_ditto_only(desc_val):
                 desc_val = date_val
                 repaired_bleed = True
             date_val = ""
 
-        # Date column ditto rule: copy-paste above row's Date
+        # Strict Date sanitizer: only valid dates (e.g. 1/2/18, 1-2-12, 1-12, 1/12) or ditto '//'
         if is_ditto_only(date_val):
             date_val = prev_date if prev_date else ""
         elif date_val:
-            date_val = re.sub(r'(?://|،،)+\s*$', '', date_val).strip()
-            if date_val:
-                prev_date = date_val
+            date_cand = re.sub(r'(?://|،،)+\s*$', '', date_val).strip()
+            valid_d = _is_date_pattern(date_cand)
+            if valid_d:
+                date_val = valid_d
+                prev_date = valid_d
+            else:
+                date_val = ""
 
-        # Folio column ditto rule: copy-paste above row's Folio
+        # Repair Folio/Amount column swaps before strict Folio & Amount sanitization
+        f_num = clean_numeric_string(folio_val) if folio_val else None
+        a_num = clean_numeric_string(amt_val) if amt_val else None
+        if f_num is not None and not amt_val and f_num >= 300:
+            amt_val = folio_val
+            folio_val = ""
+        elif f_num is not None and f_num >= 1000 and a_num is not None and a_num <= 300:
+            folio_val, amt_val = amt_val, folio_val
+
+        # Strict Folio sanitizer: only 'Nil', '-', numeric page (< 1000), or ditto '//'
         if is_ditto_only(folio_val):
             folio_val = prev_folio if prev_folio else ""
+        elif folio_val in ("—", "-"):
+            folio_val = ""
+        elif re.search(r'(?:\bN/?[ILil2Aa]\b|\bnil\b|نل|N/ا)', folio_val, re.IGNORECASE):
+            folio_val = "Nil"
+            prev_folio = "Nil"
         else:
-            if folio_val in ("N/ا", "N/L", "N/C", "N/2", "nil", "NIL", "نل"):
-                folio_val = "Nil"
-            if folio_val and folio_val not in ("—", "-"):
-                prev_folio = folio_val
+            f_ascii = _to_ascii_digits(folio_val).strip()
+            if re.fullmatch(r'\d{1,3}', f_ascii):
+                folio_val = f_ascii
+                prev_folio = f_ascii
+            else:
+                folio_val = ""
 
-        # Description (Name) column ditto rule:
-        # 1. Ditto at beginning (or ditto-only) -> copy above row's Name, ignore trailing dittos
-        # 2. Ditto after an Urdu entry -> remove/ignore the trailing ditto and keep the new Name
+        # Strict Name/Description sanitizer + Ditto Rules (first 2 words only)
         if is_ditto_only(desc_val) or re.match(r'^[\s"\']*(?://|،،|\'\'|""|,,)', desc_val):
             desc_val = prev_desc if prev_desc else ""
         elif re.search(r'(?://|،،)', desc_val):
@@ -401,24 +628,12 @@ def _resolve_and_format_rows(raw_entries: list) -> list:
         elif re.fullmatch(r'\d{1,2}[-/\.]\d{1,2}(?:[-/\.]\d{2,4})?', desc_val.strip()) and prev_desc:
             desc_val = prev_desc
         elif desc_val and not re.search(r'[\u0600-\u06FFa-zA-Z]', desc_val):
-            # Pure digits/symbols in Urdu Description (e.g. underline read as '300' or '=[P3' on subtotal row)
             desc_val = ""
         elif desc_val and desc_val not in ("—", "-"):
             prev_desc = desc_val
 
-        # Repair Folio/Amount column swaps (Folio page numbers are typically <= 299)
-        f_num = clean_numeric_string(folio_val) if folio_val else None
-        a_num = clean_numeric_string(amt_val) if amt_val else None
-        if f_num is not None and not amt_val and f_num >= 300:
-            amt_val = folio_val
-            folio_val = ""
-        elif f_num is not None and f_num >= 1000 and a_num is not None and a_num <= 300:
-            # Swapped Folio and Amount (e.g. Folio='50000', Amount='200')
-            folio_val, amt_val = amt_val, folio_val
-
-        # Reject hallucinated sequential digit strings like 1234567890
-        if amt_val and is_hallucinated_number_str(amt_val):
-            amt_val = ""
+        # Strict Amount sanitizer: pure numbers or arithmetic sums only
+        amt_val = _sanitize_amount_cell(amt_val)
 
         # Skip completely empty phantom rows (no description and no amount)
         if not desc_val and not amt_val:

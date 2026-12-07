@@ -1961,11 +1961,76 @@ tr.hitl-flagged-row td:first-child {
     border-left: 3px solid #f59e0b;
 }
 
+tr.hitl-danger-row {
+    background: rgba(239, 68, 68, 0.24) !important;
+    box-shadow: inset 0 0 0 1px rgba(239, 68, 68, 0.55);
+}
+
+tr.hitl-danger-row td {
+    background: rgba(239, 68, 68, 0.18) !important;
+    color: #fee2e2;
+}
+
+tr.hitl-danger-row td:first-child {
+    border-left: 4px solid #ef4444 !important;
+}
+
 .hitl-row-warning {
     display: block;
     font-size: 0.75rem;
     color: #fbbf24;
     margin-top: 3px;
+}
+
+tr.hitl-danger-row .hitl-row-warning {
+    color: #fca5a5;
+}
+
+.row-decision-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: 6px;
+    vertical-align: middle;
+}
+
+.btn-row-keep,
+.btn-row-cancel {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    font-size: 0.82rem;
+    font-weight: 800;
+    cursor: pointer;
+    border: 1px solid transparent;
+    transition: transform 0.12s ease, background 0.15s ease;
+    padding: 0;
+    line-height: 1;
+}
+
+.btn-row-keep {
+    background: rgba(16, 185, 129, 0.22);
+    border-color: rgba(16, 185, 129, 0.65);
+    color: #6ee7b7;
+}
+
+.btn-row-keep:hover {
+    background: rgba(16, 185, 129, 0.42);
+    transform: scale(1.06);
+}
+
+.btn-row-cancel {
+    background: rgba(239, 68, 68, 0.28);
+    border-color: rgba(248, 113, 113, 0.75);
+    color: #fecaca;
+}
+
+.btn-row-cancel:hover {
+    background: rgba(239, 68, 68, 0.55);
+    transform: scale(1.06);
 }
 
 
