@@ -646,7 +646,8 @@ def validate_ledger_table(
             continue
 
         fol_str = str(r[fol_idx] if fol_idx is not None and fol_idx < len(r) else "").strip()
-        has_folio = bool(fol_str and fol_str not in ("—", "-", "Nil", "N/L", "NIL"))
+        # Any non-empty Folio (including 'Nil') marks a real transaction row; summary rows have Folio blank
+        has_folio = bool(fol_str and fol_str not in ("—", "-"))
         is_blank_desc = (desc == "" or desc == "—" or desc == "-") and not has_folio
 
         # State: AFTER_PAID -> Consecutive blank-desc row OR کیش = DAY_NET_BALANCE (gross - paid)

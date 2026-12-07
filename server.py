@@ -333,21 +333,27 @@ def _resolve_and_format_rows(raw_entries: list) -> list:
         words = str(text or "").strip().split()
         return " ".join(words[:2])
 
-    def is_ditto(val: str) -> bool:
+    def is_ditto_only(val: str) -> bool:
         s = val.strip()
-        return s in ("//", "''", '""', "،،", ",,", '"')
-
-    table_rows = []
-    prev_date = ""
-    prev_desc = ""
+        if not s:
+            return False
+        # Matches '//', '// //', "''", '""', '،،', or ditto tokens paired only with short reference dates like '17-2 // //'
+        tokens = [t for t in s.split() if not re.fullmatch(r'\d{1,2}[-/\.]\d{1,2}(?:[-/\.]\d{2,4})?', t)]
+        return bool(tokens) and all(re.fullmatch(r'(?:/+|[\'"،،,]+)', t) for t in tokens)
 
     def _strip_closing_dash(val: str) -> str:
         s = str(val or "").strip()
-        if s in ("//", "''", '""', "،،", ",,", '"'):
-            return s
-        # Long closing dash (— / -) or stray trailing period marks end of column entry
-        s = re.sub(r'[\s/\-\—_=.,]+$', '', s).strip()
-        return s
+        if not s:
+            return ""
+        # Strip currency endings (/-, /=, single trailing /) and trailing closing dashes/dots while preserving // dittos
+        s = re.sub(r'(?<!/)/\s*[-—_=]*$', '', s)
+        s = re.sub(r'[\s\-—_=.,]+$', '', s)
+        return s.strip()
+
+    formatted_items = []
+    prev_date = ""
+    prev_desc = ""
+    prev_folio = ""
 
     for entry in raw_entries:
         norm = _normalize_entry_dict(entry)
@@ -355,26 +361,50 @@ def _resolve_and_format_rows(raw_entries: list) -> list:
         desc_val = _strip_closing_dash(norm["تفصیل آمدن (Description / Particulars)"])
         folio_val = _strip_closing_dash(norm["صفحہ (Folio)"])
         amt_val = _strip_closing_dash(norm["رقم روپیہ (Amount Rs)"])
+        repaired_bleed = False
 
-        if is_ditto(date_val):
+        # Column bleed guard: Urdu words must never remain in Date; move to Description if empty
+        if date_val and re.search(r'[\u0600-\u06FF]', date_val):
+            if not desc_val or is_ditto_only(desc_val):
+                desc_val = date_val
+                repaired_bleed = True
+            date_val = ""
+
+        # Date column ditto rule: copy-paste above row's Date
+        if is_ditto_only(date_val):
             date_val = prev_date if prev_date else ""
         elif date_val:
-            prev_date = date_val
+            date_val = re.sub(r'(?://|،،)+\s*$', '', date_val).strip()
+            if date_val:
+                prev_date = date_val
 
-        if is_ditto(desc_val) and prev_desc:
-            desc_val = prev_desc
+        # Folio column ditto rule: copy-paste above row's Folio
+        if is_ditto_only(folio_val):
+            folio_val = prev_folio if prev_folio else ""
+        else:
+            if folio_val in ("N/ا", "N/L", "N/C", "N/2", "nil", "NIL", "نل"):
+                folio_val = "Nil"
+            if folio_val and folio_val not in ("—", "-"):
+                prev_folio = folio_val
+
+        # Description (Name) column ditto rule:
+        # 1. Ditto at beginning (or ditto-only) -> copy above row's Name, ignore trailing dittos
+        # 2. Ditto after an Urdu entry -> remove/ignore the trailing ditto and keep the new Name
+        if is_ditto_only(desc_val) or re.match(r'^[\s"\']*(?://|،،|\'\'|""|,,)', desc_val):
+            desc_val = prev_desc if prev_desc else ""
+        elif re.search(r'(?://|،،)', desc_val):
+            desc_val = _strip_closing_dash(re.sub(r'(?://|،،)+', ' ', desc_val))
+            if desc_val and re.search(r'[\u0600-\u06FFa-zA-Z]', desc_val):
+                prev_desc = desc_val
+            elif prev_desc:
+                desc_val = prev_desc
         elif re.fullmatch(r'\d{1,2}[-/\.]\d{1,2}(?:[-/\.]\d{2,4})?', desc_val.strip()) and prev_desc:
-            # Reference date inside Description (e.g. '19-2 // //') inherits ditto party
             desc_val = prev_desc
         elif desc_val and not re.search(r'[\u0600-\u06FFa-zA-Z]', desc_val):
             # Pure digits/symbols in Urdu Description (e.g. underline read as '300' or '=[P3' on subtotal row)
             desc_val = ""
         elif desc_val and desc_val not in ("—", "-"):
             prev_desc = desc_val
-
-        # Normalize Nil transliteration artifacts
-        if folio_val in ("N/ا", "N/L", "N/C", "nil", "NIL", "نل"):
-            folio_val = "Nil"
 
         # Repair Folio/Amount column swaps (Folio page numbers are typically <= 299)
         f_num = clean_numeric_string(folio_val) if folio_val else None
@@ -394,12 +424,33 @@ def _resolve_and_format_rows(raw_entries: list) -> list:
         if not desc_val and not amt_val:
             continue
 
-        table_rows.append([
+        row_list = [
             date_val,
             first_two_words(desc_val),
             folio_val,
             amt_val
-        ])
+        ]
+
+        # Merge split-duplicate caused by Urdu-in-Date bleed or missing Folio split (e.g. آڈھت+2759 emitted twice)
+        if formatted_items:
+            prev_row, prev_bleed = formatted_items[-1]
+            p_amt = clean_numeric_string(prev_row[3])
+            c_amt = clean_numeric_string(row_list[3])
+            same_desc = (prev_row[1] == row_list[1] and row_list[1] != "")
+            same_amt = (p_amt is not None and c_amt is not None and p_amt == c_amt)
+            no_date_conflict = (not prev_row[0] or not row_list[0] or prev_row[0] == row_list[0])
+            complement_folio = (bool(prev_row[2]) != bool(row_list[2]))
+            if same_desc and same_amt and no_date_conflict and (prev_bleed or repaired_bleed or complement_folio):
+                if not prev_row[0] and row_list[0]:
+                    prev_row[0] = row_list[0]
+                if not prev_row[2] and row_list[2]:
+                    prev_row[2] = row_list[2]
+                formatted_items[-1] = (prev_row, False)
+                continue
+
+        formatted_items.append((row_list, repaired_bleed))
+
+    table_rows = [r for r, _ in formatted_items]
 
     # Guard against trailing VLM repetition loops (e.g. a 3-8 row block repeating at the end of a half-page)
     for cycle_len in range(2, 9):
