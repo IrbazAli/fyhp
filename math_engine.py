@@ -549,11 +549,13 @@ def validate_ledger_table(
             "row_results": row_results,
         }
 
-    # Mode 3: Single-amount Roznamcha / Khata with Block Arithmetic
-    # Supports:
-    # - Explicit total rows (کل / میزان / Total)
-    # - Roznamcha receipt blocks: opening کیش + entries == blank-desc subtotal
-    # - Expense deductions (خرچ): subtotal - خرچ == closing کیش / blank-desc balance
+    # Mode 3: Single-amount Roznamcha / Khata with 4-State Munshi Block FSM
+    # States: COLLECTING -> AFTER_GROSS -> AFTER_PAID -> AFTER_BALANCE
+    # Rules:
+    # 1. Every regular entry MUST have a name/description + amount (CREDIT_ENTRY).
+    # 2. First blank-desc row (no Folio) after entries = DAY_GROSS_CREDIT (sum of above entries).
+    # 3. Consecutive next blank-desc row OR 'خرچ' row = DAY_PAID_DEDUCTION (paid/minus from credit).
+    # 4. Consecutive next blank-desc row OR 'کیش' row = DAY_NET_BALANCE (gross - paid).
     amt_idx = col_map["amount"] if col_map["amount"] is not None else (len(columns) - 1 if columns else None)
     desc_idx = col_map["desc"]
     fol_idx = col_map["folio"]
@@ -566,17 +568,26 @@ def validate_ledger_table(
         dl = d.strip().lower()
         return dl in ("کیش", "حاضر کیش", "نقد کیش") or dl.startswith("کیش ")
 
+    def _is_izafi(d: str) -> bool:
+        dl = d.strip().lower()
+        return dl == "اضافی" or dl.startswith("اضافی ")
+
     row_results: List[Dict[str, Any]] = []
     flagged: List[int] = []
 
+    state = "COLLECTING"
     block_rows: List[Tuple[int, float]] = []
     block_sum = 0.0
-    prev_subtotal: Optional[float] = None
-    last_kharch_val: Optional[float] = None
-    just_saw_kharch = False
+    gross_val: Optional[float] = None
+    paid_val: Optional[float] = None
+    net_val: Optional[float] = None
+    last_net_idx: Optional[int] = None
+
     verified_blocks = 0
     block_errors: List[str] = []
-    total_gross_sum = 0.0
+    total_credit_sum = 0.0
+    total_paid_sum = 0.0
+    total_gross_fallback = 0.0
     extracted_total = None
     total_row_idx = None
 
@@ -590,100 +601,143 @@ def validate_ledger_table(
             total_row_idx = idx
             extracted_total = parsed_amt
             row_results.append({
-                "index": idx, "status": "TOTAL_ROW", "is_valid": parsed_amt is not None,
-                "requires_hitl": parsed_amt is None,
+                "index": idx, "status": "TOTAL_ROW", "row_role": "PAGE_TOTAL",
+                "is_valid": parsed_amt is not None, "requires_hitl": parsed_amt is None,
                 "warning_message": "" if parsed_amt is not None else "Total row amount could not be parsed."
             })
             if parsed_amt is None:
                 flagged.append(idx)
-            just_saw_kharch = False
+            state = "COLLECTING"
+            gross_val = None
+            paid_val = None
             continue
 
         if not amt_str or amt_str in ("—", "-"):
             flagged.append(idx)
             row_results.append({
-                "index": idx, "status": "MISSING_AMOUNT", "is_valid": False,
-                "requires_hitl": True, "warning_message": "Missing amount in transaction row."
+                "index": idx, "status": "MISSING_AMOUNT", "row_role": "CREDIT_ENTRY",
+                "is_valid": False, "requires_hitl": True,
+                "warning_message": "Missing amount in transaction row."
             })
-            just_saw_kharch = False
+            if state in ("AFTER_GROSS", "AFTER_BALANCE"):
+                state = "COLLECTING"
+                block_rows = []
+                block_sum = 0.0
+                gross_val = None
+                paid_val = None
             continue
 
         if is_hallucinated_number_str(amt_str):
             flagged.append(idx)
             row_results.append({
-                "index": idx, "status": "HALLUCINATED_AMOUNT", "is_valid": False,
-                "requires_hitl": True, "warning_message": f"Rejected VLM digit hallucination: '{amt_str}'."
+                "index": idx, "status": "HALLUCINATED_AMOUNT", "row_role": "CREDIT_ENTRY",
+                "is_valid": False, "requires_hitl": True,
+                "warning_message": f"Rejected VLM digit hallucination: '{amt_str}'."
             })
-            just_saw_kharch = False
             continue
 
         if parsed_amt is None:
             flagged.append(idx)
             row_results.append({
-                "index": idx, "status": "UNPARSEABLE_AMOUNT", "is_valid": False,
-                "requires_hitl": True, "warning_message": f"Invalid numeric amount: '{amt_str}'."
+                "index": idx, "status": "UNPARSEABLE_AMOUNT", "row_role": "CREDIT_ENTRY",
+                "is_valid": False, "requires_hitl": True,
+                "warning_message": f"Invalid numeric amount: '{amt_str}'."
             })
-            just_saw_kharch = False
             continue
 
-        # Blank-description row inside Roznamcha (subtotal or post-kharch balance; subtotals never have a Folio)
         fol_str = str(r[fol_idx] if fol_idx is not None and fol_idx < len(r) else "").strip()
-        has_folio = bool(fol_str and fol_str not in ("—", "-", "Nil"))
-        is_blank_desc = (desc == "" or desc == "—") and not has_folio
-        if is_blank_desc and (just_saw_kharch and prev_subtotal is not None and last_kharch_val is not None):
-            expected_bal = round(prev_subtotal - last_kharch_val, 2)
-            diff = round(abs(expected_bal - parsed_amt), 2)
-            ok = diff <= tolerance or (abs(expected_bal) > 0 and diff / abs(expected_bal) <= relative_tolerance)
+        has_folio = bool(fol_str and fol_str not in ("—", "-", "Nil", "N/L", "NIL"))
+        is_blank_desc = (desc == "" or desc == "—" or desc == "-") and not has_folio
+
+        # State: AFTER_PAID -> Consecutive blank-desc row OR کیش = DAY_NET_BALANCE (gross - paid)
+        if state == "AFTER_PAID" and (is_blank_desc or _is_cash(desc)) and gross_val is not None and paid_val is not None:
+            expected_net = round(gross_val - paid_val, 2)
+            diff = round(abs(expected_net - parsed_amt), 2)
+            ok = diff <= tolerance or (abs(expected_net) > 0 and diff / abs(expected_net) <= relative_tolerance)
             if ok:
                 verified_blocks += 1
                 row_results.append({
-                    "index": idx, "status": "VERIFIED_BALANCE", "is_valid": True,
-                    "requires_hitl": False, "parsed_amount": parsed_amt,
+                    "index": idx, "status": "VERIFIED_BALANCE", "row_role": "DAY_NET_BALANCE",
+                    "is_valid": True, "requires_hitl": False, "parsed_amount": parsed_amt,
                     "warning_message": ""
                 })
-                prev_subtotal = parsed_amt
-                block_rows = [(idx, parsed_amt)]
-                block_sum = parsed_amt
             else:
                 flagged.append(idx)
-                msg = f"Balance mismatch: {prev_subtotal:,.0f} - {last_kharch_val:,.0f} = {expected_bal:,.0f}, read {parsed_amt:,.0f} (diff {diff:,.0f})."
+                msg = f"Net day total mismatch: {gross_val:,.0f} - {paid_val:,.0f} = {expected_net:,.0f}, read {parsed_amt:,.0f} (diff {diff:,.0f})."
                 block_errors.append(msg)
                 row_results.append({
-                    "index": idx, "status": "BLOCK_BALANCE_MISMATCH", "is_valid": False,
-                    "requires_hitl": True, "parsed_amount": parsed_amt,
+                    "index": idx, "status": "BLOCK_BALANCE_MISMATCH", "row_role": "DAY_NET_BALANCE",
+                    "is_valid": False, "requires_hitl": True, "parsed_amount": parsed_amt,
                     "warning_message": msg,
-                    "suggested_correction": {"row_idx": idx, "column_idx": amt_idx, "suggested_value": f"{expected_bal:g}/-"}
+                    "suggested_correction": {"row_idx": idx, "column_idx": amt_idx, "suggested_value": f"{expected_net:g}/-"}
                 })
-                prev_subtotal = parsed_amt
-                block_rows = [(idx, parsed_amt)]
-                block_sum = parsed_amt
-            just_saw_kharch = False
-            last_kharch_val = None
+            net_val = parsed_amt
+            last_net_idx = idx
+            gross_val = parsed_amt
+            paid_val = None
+            block_rows = [(idx, parsed_amt)]
+            block_sum = parsed_amt
+            state = "AFTER_BALANCE"
             continue
 
-        if is_blank_desc and len(block_rows) >= 2:
+        # State: AFTER_GROSS or AFTER_BALANCE -> Consecutive blank-desc OR خرچ = DAY_PAID_DEDUCTION
+        if state in ("AFTER_GROSS", "AFTER_BALANCE") and (_is_kharch(desc) or is_blank_desc) and gross_val is not None:
+            paid_val = parsed_amt
+            total_paid_sum += parsed_amt
+            row_results.append({
+                "index": idx, "status": "EXPENSE_ROW", "row_role": "DAY_PAID_DEDUCTION",
+                "is_valid": True, "requires_hitl": False, "parsed_amount": parsed_amt,
+                "warning_message": ""
+            })
+            state = "AFTER_PAID"
+            continue
+
+        # State: COLLECTING -> Check blank-description row (Subtotal vs Missing Name)
+        if state == "COLLECTING" and (desc == "" or desc == "—" or desc == "-"):
+            # Look ahead to distinguish a mid-block missed description from a genuine day credit subtotal
+            next_is_named_entry = False
+            if idx + 1 < len(rows):
+                next_desc = str(rows[idx + 1][desc_idx] if desc_idx is not None and desc_idx < len(rows[idx + 1]) else "").strip()
+                if next_desc and next_desc not in ("—", "-") and not _is_kharch(next_desc) and not _is_cash(next_desc):
+                    next_is_named_entry = True
+
+            is_missing_name_guard = (
+                has_folio
+                or len(block_rows) == 0
+                or (block_sum > 0 and parsed_amt < block_sum * 0.45 and next_is_named_entry)
+            )
+            if is_missing_name_guard:
+                # Regular credit entry whose description/name was missed by VLM
+                flagged.append(idx)
+                block_rows.append((idx, parsed_amt))
+                block_sum += parsed_amt
+                total_gross_fallback += parsed_amt
+                total_credit_sum += parsed_amt
+                row_results.append({
+                    "index": idx, "status": "MISSING_DESCRIPTION", "row_role": "CREDIT_ENTRY",
+                    "is_valid": False, "requires_hitl": True, "parsed_amount": parsed_amt,
+                    "warning_message": "Transaction row requires a name/description (only summary rows may leave it blank)."
+                })
+                continue
+
+            # Genuine 1st blank-description row after >=1 named entries -> DAY_GROSS_CREDIT
             expected_sub = round(block_sum, 2)
             diff = round(abs(expected_sub - parsed_amt), 2)
             ok = diff <= tolerance or (parsed_amt > 0 and diff / parsed_amt <= relative_tolerance)
             if ok:
                 verified_blocks += 1
                 row_results.append({
-                    "index": idx, "status": "VERIFIED_SUBTOTAL", "is_valid": True,
-                    "requires_hitl": False, "parsed_amount": parsed_amt,
+                    "index": idx, "status": "VERIFIED_SUBTOTAL", "row_role": "DAY_GROSS_CREDIT",
+                    "is_valid": True, "requires_hitl": False, "parsed_amount": parsed_amt,
                     "warning_message": ""
                 })
-                prev_subtotal = parsed_amt
-                block_rows = []
-                block_sum = 0.0
             else:
                 flagged.append(idx)
-                # Try single-row residual localization within the block
-                signed_diff = round(expected_sub - parsed_amt, 2)  # >0 means block_sum is higher than subtotal
+                signed_diff = round(expected_sub - parsed_amt, 2)
                 localized_hint = ""
                 for b_idx, b_val in block_rows:
                     candidate = round(b_val - signed_diff, 2)
                     if candidate > 0 and b_idx < len(row_results):
-                        # Check if the adjusted value matches digit-length/prefix plausibility
                         s_orig = str(int(round(b_val)))
                         s_cand = str(int(round(candidate)))
                         if s_orig[0] == s_cand[0] or abs(len(s_orig) - len(s_cand)) <= 1:
@@ -701,70 +755,78 @@ def validate_ledger_table(
                                 flagged.append(b_idx)
                             break
 
-                msg = f"Subtotal mismatch: sum of {len(block_rows)} rows ({expected_sub:,.0f}) != subtotal ({parsed_amt:,.0f}), diff {diff:,.0f}.{localized_hint}"
+                msg = f"Day credit subtotal mismatch: sum of {len(block_rows)} rows ({expected_sub:,.0f}) != total ({parsed_amt:,.0f}), diff {diff:,.0f}.{localized_hint}"
                 block_errors.append(msg)
                 row_results.append({
-                    "index": idx, "status": "BLOCK_MATH_MISMATCH", "is_valid": False,
-                    "requires_hitl": True, "parsed_amount": parsed_amt,
+                    "index": idx, "status": "BLOCK_MATH_MISMATCH", "row_role": "DAY_GROSS_CREDIT",
+                    "is_valid": False, "requires_hitl": True, "parsed_amount": parsed_amt,
                     "warning_message": msg,
                     "suggested_correction": {"row_idx": idx, "column_idx": amt_idx, "suggested_value": f"{expected_sub:g}/-"}
                 })
-                prev_subtotal = parsed_amt
-                block_rows = []
-                block_sum = 0.0
-            just_saw_kharch = False
+
+            gross_val = parsed_amt
+            paid_val = None
+            block_rows = []
+            block_sum = 0.0
+            state = "AFTER_GROSS"
             continue
 
-        # Expense row (خرچ)
+        # Named خرچ outside AFTER_GROSS/AFTER_BALANCE
         if _is_kharch(desc):
-            just_saw_kharch = True
-            last_kharch_val = parsed_amt
+            paid_val = parsed_amt
+            total_paid_sum += parsed_amt
+            if gross_val is None and block_sum > 0:
+                gross_val = block_sum
             row_results.append({
-                "index": idx, "status": "EXPENSE_ROW", "is_valid": True,
-                "requires_hitl": False, "parsed_amount": parsed_amt, "warning_message": ""
+                "index": idx, "status": "EXPENSE_ROW", "row_role": "DAY_PAID_DEDUCTION",
+                "is_valid": True, "requires_hitl": False, "parsed_amount": parsed_amt,
+                "warning_message": ""
+            })
+            state = "AFTER_PAID"
+            continue
+
+        # Transition from AFTER_GROSS / AFTER_BALANCE / AFTER_PAID into a new named entry
+        if state in ("AFTER_GROSS", "AFTER_BALANCE", "AFTER_PAID"):
+            if state == "AFTER_BALANCE" and _is_izafi(desc) and net_val is not None and last_net_idx is not None:
+                # Addition on top of verified net balance (e.g. اضافی 200)
+                block_rows = [(last_net_idx, net_val), (idx, parsed_amt)]
+                block_sum = net_val + parsed_amt
+            elif state == "AFTER_BALANCE" and _is_cash(desc) and net_val is not None:
+                # Cross-day carry-forward check: previous net balance should match next opening کیش
+                cf_diff = round(abs(net_val - parsed_amt), 2)
+                if cf_diff <= tolerance or (abs(net_val) > 0 and cf_diff / abs(net_val) <= relative_tolerance):
+                    verified_blocks += 1
+                block_rows = [(idx, parsed_amt)]
+                block_sum = parsed_amt
+            else:
+                block_rows = [(idx, parsed_amt)]
+                block_sum = parsed_amt
+            gross_val = None
+            paid_val = None
+            net_val = None
+            state = "COLLECTING"
+            total_credit_sum += parsed_amt
+            total_gross_fallback += parsed_amt
+            row_results.append({
+                "index": idx, "status": "PARSED_OK", "row_role": "CREDIT_ENTRY",
+                "is_valid": True, "requires_hitl": False, "parsed_amount": parsed_amt,
+                "warning_message": ""
             })
             continue
 
-        # Closing cash (کیش) immediately following خرچ
-        if _is_cash(desc) and just_saw_kharch and prev_subtotal is not None and last_kharch_val is not None:
-            expected_cash = round(prev_subtotal - last_kharch_val, 2)
-            diff = round(abs(expected_cash - parsed_amt), 2)
-            ok = diff <= tolerance or (abs(expected_cash) > 0 and diff / abs(expected_cash) <= relative_tolerance)
-            if ok:
-                verified_blocks += 1
-                row_results.append({
-                    "index": idx, "status": "VERIFIED_CLOSING_CASH", "is_valid": True,
-                    "requires_hitl": False, "parsed_amount": parsed_amt, "warning_message": ""
-                })
-            else:
-                flagged.append(idx)
-                msg = f"Closing cash mismatch: {prev_subtotal:,.0f} - {last_kharch_val:,.0f} = {expected_cash:,.0f}, read {parsed_amt:,.0f} (diff {diff:,.0f})."
-                block_errors.append(msg)
-                row_results.append({
-                    "index": idx, "status": "BLOCK_CASH_MISMATCH", "is_valid": False,
-                    "requires_hitl": True, "parsed_amount": parsed_amt, "warning_message": msg,
-                    "suggested_correction": {"row_idx": idx, "column_idx": amt_idx, "suggested_value": f"{expected_cash:g}/-"}
-                })
-            # Closing cash also opens the next date block
-            prev_subtotal = None
-            last_kharch_val = None
-            just_saw_kharch = False
-            block_rows = [(idx, parsed_amt)]
-            block_sum = parsed_amt
-            total_gross_sum += parsed_amt
-            continue
-
-        # Regular receipt / expense line item
-        just_saw_kharch = False
+        # Regular named entry inside COLLECTING
         block_rows.append((idx, parsed_amt))
         block_sum += parsed_amt
-        total_gross_sum += parsed_amt
+        total_credit_sum += parsed_amt
+        total_gross_fallback += parsed_amt
         row_results.append({
-            "index": idx, "status": "PARSED_OK", "is_valid": True,
-            "requires_hitl": False, "parsed_amount": parsed_amt, "warning_message": ""
+            "index": idx, "status": "PARSED_OK", "row_role": "CREDIT_ENTRY",
+            "is_valid": True, "requires_hitl": False, "parsed_amount": parsed_amt,
+            "warning_message": ""
         })
 
-    sum_amounts = round(total_gross_sum, 2)
+    sum_amounts = round(total_credit_sum if total_credit_sum > 0 else total_gross_fallback, 2)
+    computed_net = round(sum_amounts - total_paid_sum, 2) if total_paid_sum > 0 else sum_amounts
     total_diff = 0.0
     total_valid = True
 
@@ -812,6 +874,9 @@ def validate_ledger_table(
         "requires_hitl": not is_valid,
         "audit_summary": summary,
         "sum_of_amounts": sum_amounts,
+        "total_credit": round(total_credit_sum, 2),
+        "total_paid": round(total_paid_sum, 2),
+        "net_balance": computed_net,
         "extracted_total": extracted_total,
         "total_diff": total_diff,
         "verified_blocks": verified_blocks,

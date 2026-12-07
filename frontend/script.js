@@ -453,9 +453,12 @@ document.addEventListener('DOMContentLoaded', () => {
         bannerEl.classList.add(isOk ? 'status-verified' : 'status-warning');
 
         const badgeText = isOk ? '✅ ALL VERIFIED' : `⚠️ ${validation.status || 'NEEDS REVIEW'}`;
-        const sumText = (validation.sum_of_amounts !== undefined)
-            ? `Computed Sum: ${Number(validation.sum_of_amounts).toLocaleString('en-US')}/-`
-            : '';
+        let sumText = '';
+        if (validation.total_credit !== undefined && validation.total_paid > 0) {
+            sumText = `Credit: ${Number(validation.total_credit).toLocaleString('en-US')}/- | خرچ: ${Number(validation.total_paid).toLocaleString('en-US')}/- | Net: ${Number(validation.net_balance).toLocaleString('en-US')}/-`;
+        } else if (validation.sum_of_amounts !== undefined) {
+            sumText = `Computed Sum: ${Number(validation.sum_of_amounts).toLocaleString('en-US')}/-`;
+        }
 
         bannerEl.innerHTML = `
             <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
@@ -469,6 +472,21 @@ document.addEventListener('DOMContentLoaded', () => {
             const hasFix = (validation.row_results || []).some(r => r.suggested_correction && r.suggested_correction.suggested_value !== undefined);
             fixBtnEl.classList.toggle('hidden', !hasFix);
         }
+    }
+
+    function formatDisplayAmount(raw) {
+        if (!raw) return '<span class="empty-dash">—</span>';
+        const s = String(raw).trim();
+        if (s === '' || s === '-' || s === '—') return '<span class="empty-dash">—</span>';
+        if (s.includes('+') || s.includes('=')) {
+            return `<span class="amount-val">${s}</span>`;
+        }
+        const numStr = s.replace(/[\/\-=]/g, '').replace(/,/g, '').trim();
+        const num = Number(numStr);
+        if (numStr !== '' && !Number.isNaN(num) && /^\d+(?:\.\d+)?$/.test(numStr)) {
+            return `<span class="amount-val">${num.toLocaleString('en-US')}/-</span>`;
+        }
+        return `<span class="amount-val">${s}</span>`;
     }
 
     function renderLedgerTableAndValidation(columns, rows, validation) {
@@ -493,7 +511,7 @@ document.addEventListener('DOMContentLoaded', () => {
         headerTr.appendChild(statusTh);
         thead.appendChild(headerTr);
 
-        // Build Table Body with Inline HITL Editing
+        // Build Table Body (restores past badge display + notranslate while keeping HITL editing)
         tbody.innerHTML = '';
         rows.forEach((rowCells, rowIdx) => {
             const tr = document.createElement('tr');
@@ -511,7 +529,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
                 td.contentEditable = "true";
                 td.spellcheck = false;
-                td.classList.add('hitl-editable-cell');
+                td.setAttribute('translate', 'no');
+                td.classList.add('hitl-editable-cell', 'notranslate');
                 td.dataset.rowIdx = String(rowIdx);
                 td.dataset.colIdx = String(colIdx);
 
@@ -522,16 +541,22 @@ document.addEventListener('DOMContentLoaded', () => {
 
                 if (colName.includes('تاریخ') || colName.includes('Date')) {
                     td.classList.add('col-date');
-                    td.textContent = (val && val !== '—' && val !== '-') ? val : '—';
+                    td.innerHTML = (val && val !== '—' && val !== '-')
+                        ? `<span class="cell-badge date-badge">${val}</span>`
+                        : `<span class="empty-dash">—</span>`;
                 } else if (colName.includes('آمدن') || colName.includes('تفصیل') || colName.includes('Description') || colName.includes('Particulars')) {
-                    td.classList.add('col-desc', 'urdu-desc');
-                    td.textContent = (val && val !== '—') ? val : '—';
+                    td.classList.add('col-desc');
+                    td.innerHTML = (val && val !== '—')
+                        ? `<span class="urdu-desc" dir="rtl">${val}</span>`
+                        : `<span class="empty-dash">—</span>`;
                 } else if (colName.includes('صفحہ') || colName.includes('صفحه') || colName.includes('Folio') || colName.includes('Page')) {
                     td.classList.add('col-folio');
-                    td.textContent = (val && val !== '—' && val !== '-') ? val : '—';
+                    td.innerHTML = (val && val !== '—' && val !== '-')
+                        ? `<span class="cell-badge folio-badge">${val}</span>`
+                        : `<span class="empty-dash">—</span>`;
                 } else if (colName.includes('رقم') || colName.includes('Amount')) {
-                    td.classList.add('col-amount', 'amount-val');
-                    td.textContent = (val && val !== '—' && val !== '-') ? val : '—';
+                    td.classList.add('col-amount');
+                    td.innerHTML = formatDisplayAmount(val);
                 } else {
                     td.textContent = (val !== '') ? val : '—';
                 }
@@ -555,11 +580,20 @@ document.addEventListener('DOMContentLoaded', () => {
 
             const auditTd = document.createElement('td');
             auditTd.style.fontSize = '0.78rem';
+            const role = rowRes.row_role || '';
+            let roleBadge = '';
+            if (role === 'DAY_GROSS_CREDIT') roleBadge = '<span style="color:#60a5fa;">∑ کل آمدن</span>';
+            else if (role === 'DAY_PAID_DEDUCTION') roleBadge = '<span style="color:#f59e0b;">− خرچ / ادائیگی</span>';
+            else if (role === 'DAY_NET_BALANCE') roleBadge = '<span style="color:#34d399;">= بقایا / صافی</span>';
+
             if (isFlagged) {
                 auditTd.innerHTML = `<span style="color:#fbbf24; font-weight:700;">⚠️ Review</span>` +
+                    (roleBadge ? `<div style="font-size:0.72rem; margin-top:2px;">${roleBadge}</div>` : '') +
                     (rowRes.warning_message ? `<span class="hitl-row-warning">${rowRes.warning_message}</span>` : '');
             } else {
-                auditTd.innerHTML = `<span style="color:#34d399; font-weight:600;">✓ OK</span>`;
+                auditTd.innerHTML = roleBadge
+                    ? `<span style="font-weight:600;">${roleBadge} ✓</span>`
+                    : `<span style="color:#34d399; font-weight:600;">✓ OK</span>`;
             }
             tr.appendChild(auditTd);
             tbody.appendChild(tr);
@@ -2305,6 +2339,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     labelText = `${line.category || 'layout'} (${Math.round((line.confidence || 0) * 100)}%)`;
                 } else if (engineKey === 'paddleocr') {
                     labelText = `Text #${line.line_idx + 1}`;
+                } else if (engineKey === 'layoutlm') {
+                    labelText = `${line.category || 'region'} (${Math.round((line.confidence || 0) * 100)}%)`;
                 }
 
                 ctx.save();
@@ -2471,6 +2507,7 @@ document.addEventListener('DOMContentLoaded', () => {
             else if (engineKey === 'table_transformer') labelExtra = ` • ${line.category || 'box'}`;
             else if (engineKey === 'yolo') labelExtra = ` • ${line.category || 'layout'}`;
             else if (engineKey === 'paddleocr') labelExtra = ' • Text Polygon';
+            else if (engineKey === 'layoutlm') labelExtra = ` • ${line.category || 'region'} (${Math.round((line.confidence || 0) * 100)}%)`;
             else labelExtra = ` • ${line.baseline_points_count || 0} pts`;
 
             const info = document.createElement('div');

@@ -111,32 +111,30 @@ STANDARD_COLUMNS = [
 
 
 def _build_ledger_prompt(context_date: str = "") -> str:
-    """Builds a clean, example-agnostic Urdu ledger extraction prompt without real data anchors."""
+    """Builds a concise, Amount-anchored Urdu ledger extraction prompt without real data anchors."""
     date_ctx = (
-        f"\nCONTEXT FROM TOP HALF: The last active date above this section was '{context_date}'. "
-        "Inherit that date for opening rows if no new date is written until another date appears.\n"
+        f"\nCONTEXT FROM TOP HALF: Last active date above was '{context_date}'. "
+        "Inherit it if opening rows have no new date.\n"
         if context_date else ""
     )
     return (
-        "You are an expert handwritten Urdu ledger transcription system.\n"
-        "Extract EVERY row that has an amount under the leftmost 'رقم روپیہ' (Amount) column into valid JSON.\n"
+        "Transcribe EVERY ruled row that has an amount under the leftmost 'رقم روپیہ' (Amount) column into valid JSON, "
+        "one horizontal line at a time from top to bottom (including total/خرچ/کیش rows below horizontal lines).\n"
         f"{date_ctx}\n"
-        "CRITICAL EXTRACTION RULES:\n"
-        "1. Every row written under 'رقم روپیہ' (Amount) MUST be an INDEPENDENT object in 'entries'. DO NOT merge rows.\n"
-        "2. BLANK-DESCRIPTION / SUBTOTAL ROWS: If a row has an amount under 'رقم روپیہ' (such as a horizontal-line subtotal or balance) with NOTHING written in 'تفصیل', output \"\" for Description — NEVER skip the row and NEVER copy 'خرچ' or the row above.\n"
-        "3. DITTO MARKS (//): When '//' appears in Description or Date, output literal \"//\" (do NOT skip it and do NOT let 'صفحہ' numbers like 200 or Nil shift into Description).\n"
-        "4. FOLIO ('صفحہ') vs AMOUNT ('رقم روپیہ'): 'صفحہ' is the narrow middle column (small page numbers like 1–300 or 'Nil', or \"\"); 'رقم روپیہ' is the leftmost column (rupee amounts). NEVER put a rupee amount inside 'صفحہ' or swap Folio and Amount.\n"
-        "5. IGNORE MARGIN SCRATCHPAD MATH: Multi-line vertical calculations scribbled inside the rightmost 'تاریخ' (Date) column are rough margin notes, NOT 'رقم روپیہ' transaction entries.\n"
-        "6. DATE CARRY-FORWARD: If a date applies to consecutive rows below it, repeat that date for those rows.\n"
-        "7. NEVER copy placeholder labels. Transcribe only the actual ink visible on the page.\n\n"
-        "Output valid JSON only with this exact schema:\n"
+        "RULES:\n"
+        "1. Anchor every object on its leftmost 'رقم روپیہ' (Amount) first, then align 'صفحہ', 'تفصیل آمدن', and 'تاریخ' on that exact same ruled line.\n"
+        "2. LONG CLOSING DASH (— / -): A long horizontal dash at the end of any cell marks the end of that entry — ignore it (never read it as a digit, dot, or minus sign).\n"
+        "3. STRICT URDU & DITTO MARKS (//): Transcribe 'تفصیل آمدن' strictly in original handwritten Urdu Nastaliq (never translate to English). Output \"//\" only when literal '//' marks are written; output \"\" on blank total/summary rows.\n"
+        "4. FOLIO ('صفحہ'): Narrow middle column (page number, 'Nil', or \"\"). Never put rupee amounts in 'صفحہ'.\n"
+        "5. IGNORE MARGIN SCRATCHPAD: Rough vertical calculations inside the right 'تاریخ' margin are NOT table rows.\n\n"
+        "Output valid JSON only with this exact key order:\n"
         "{\n"
         "  \"entries\": [\n"
         "    {\n"
-        "      \"تاریخ (Date)\": \"<date_from_right_col_or_empty>\",\n"
+        "      \"رقم روپیہ (Amount Rs)\": \"<digits_on_this_line>\",\n"
+        "      \"صفحہ (Folio)\": \"<folio_or_Nil_or_empty>\",\n"
         "      \"تفصیل آمدن (Description / Particulars)\": \"<urdu_text_or_ditto_//_or_empty>\",\n"
-        "      \"صفحہ (Folio)\": \"<folio_number_or_Nil_or_empty>\",\n"
-        "      \"رقم روپیہ (Amount Rs)\": \"<digits_from_left_amount_col>\"\n"
+        "      \"تاریخ (Date)\": \"<date_or_ditto_//_or_empty>\"\n"
         "    }\n"
         "  ]\n"
         "}\n"
@@ -250,7 +248,7 @@ def _run_single_page_vlm(
                     **inputs,
                     max_new_tokens=2048,
                     do_sample=False,
-                    repetition_penalty=1.15
+                    repetition_penalty=1.03
                 )
 
     generated_ids_trimmed = [
@@ -343,12 +341,20 @@ def _resolve_and_format_rows(raw_entries: list) -> list:
     prev_date = ""
     prev_desc = ""
 
+    def _strip_closing_dash(val: str) -> str:
+        s = str(val or "").strip()
+        if s in ("//", "''", '""', "،،", ",,", '"'):
+            return s
+        # Long closing dash (— / -) or stray trailing period marks end of column entry
+        s = re.sub(r'[\s/\-\—_=.,]+$', '', s).strip()
+        return s
+
     for entry in raw_entries:
         norm = _normalize_entry_dict(entry)
-        date_val = norm["تاریخ (Date)"]
-        desc_val = norm["تفصیل آمدن (Description / Particulars)"]
-        folio_val = norm["صفحہ (Folio)"]
-        amt_val = norm["رقم روپیہ (Amount Rs)"]
+        date_val = _strip_closing_dash(norm["تاریخ (Date)"])
+        desc_val = _strip_closing_dash(norm["تفصیل آمدن (Description / Particulars)"])
+        folio_val = _strip_closing_dash(norm["صفحہ (Folio)"])
+        amt_val = _strip_closing_dash(norm["رقم روپیہ (Amount Rs)"])
 
         if is_ditto(date_val):
             date_val = prev_date if prev_date else ""

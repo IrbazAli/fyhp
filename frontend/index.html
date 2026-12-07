@@ -100,8 +100,11 @@
                             <button type="button" class="btn-engine-pill" data-engine="paddleocr" onclick="selectBenchmarkEngine('paddleocr')">
                                 🔍 PaddleOCR DBNet
                             </button>
+                            <button type="button" class="btn-engine-pill" data-engine="layoutlm" onclick="selectBenchmarkEngine('layoutlm')">
+                                🧩 LayoutLMv3
+                            </button>
                             <button type="button" class="btn-engine-pill btn-pill-all" data-engine="all" onclick="selectBenchmarkEngine('all')">
-                                ⚡ Compare All 5 (Scorecard)
+                                ⚡ Compare All 6 (Scorecard)
                             </button>
                         </div>
                     </div>
@@ -464,8 +467,11 @@
                         <button type="button" class="btn-engine-pill" data-engine="paddleocr" onclick="switchBenchmarkEngine('paddleocr')">
                             🔍 PaddleOCR DBNet
                         </button>
+                        <button type="button" class="btn-engine-pill" data-engine="layoutlm" onclick="switchBenchmarkEngine('layoutlm')">
+                            🧩 LayoutLMv3
+                        </button>
                         <button type="button" class="btn-engine-pill btn-pill-all" data-engine="all" onclick="switchBenchmarkEngine('all')">
-                            ⚡ Compare All 5 (Scorecard)
+                            ⚡ Compare All 6 (Scorecard)
                         </button>
                     </div>
                 </div>
@@ -679,8 +685,8 @@
 
                         <div id="ledger-validation-banner" class="validation-banner hidden"></div>
 
-                        <div class="table-container">
-                            <table id="results-table" class="urdu-table">
+                        <div class="table-container" translate="no">
+                            <table id="results-table" class="urdu-table notranslate" translate="no">
                                 <thead id="results-thead">
                                     <!-- Dynamic Columns -->
                                 </thead>
@@ -722,6 +728,6 @@
         </main>
     </div>
 
-    <script src="script.js?v=20261203_v2"></script>
+    <script src="script.js?v=20261207_fsm_v3"></script>
 </body>
 </html>

@@ -19,6 +19,7 @@ from segmentation_benchmark.opencv_ruling_engine import OpenCVRulingPreprocessor
 from segmentation_benchmark.table_transformer_engine import TableTransformerPreprocessor
 from segmentation_benchmark.yolo_engine import YOLOLayoutPreprocessor
 from segmentation_benchmark.paddle_det_engine import PaddleDBNetPreprocessor
+from segmentation_benchmark.layoutlm_engine import LayoutLMPreprocessor
 
 _ENGINES = {
     "kraken": KrakenBLLAPreprocessor(),
@@ -26,6 +27,7 @@ _ENGINES = {
     "table_transformer": TableTransformerPreprocessor(),
     "yolo": YOLOLayoutPreprocessor(),
     "paddleocr": PaddleDBNetPreprocessor(),
+    "layoutlm": LayoutLMPreprocessor(),
 }
 
 ENGINE_META = {
@@ -78,6 +80,16 @@ ENGINE_META = {
         "strengths": "Separates individual text clusters into irregular bounding polygons.",
         "limitations": "Splits entries into scattered word fragments rather than cohesive ledger rows.",
         "fine_tunable": "Yes, documented PP-OCR detection training workflow."
+    },
+    "layoutlm": {
+        "name": "LayoutLMv3",
+        "title": "Microsoft LayoutLMv3 Semantic Layout Segmenter",
+        "objective": "Classify and segment document regions using 2D spatial + visual embeddings",
+        "output_type": "Semantic Region BBoxes (Header / Question / Answer / Other)",
+        "device": "GPU (cuda:0)",
+        "strengths": "Jointly models visual patches and 2D spatial geometry to tag headers and key-value blocks.",
+        "limitations": "Pretrained on printed English forms (FUNSD); relies on region proposals without Urdu OCR.",
+        "fine_tunable": "Yes, fine-tunable via HuggingFace TokenClassification on custom JSON/FUNSD annotations."
     }
 }
 

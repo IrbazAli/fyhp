@@ -19,6 +19,7 @@ from segmentation_benchmark.opencv_ruling_engine import OpenCVRulingPreprocessor
 from segmentation_benchmark.table_transformer_engine import TableTransformerPreprocessor
 from segmentation_benchmark.yolo_engine import YOLOLayoutPreprocessor
 from segmentation_benchmark.paddle_det_engine import PaddleDBNetPreprocessor
+from segmentation_benchmark.layoutlm_engine import LayoutLMPreprocessor
 
 __all__ = [
     "run_single_engine",
@@ -27,5 +28,6 @@ __all__ = [
     "OpenCVRulingPreprocessor",
     "TableTransformerPreprocessor",
     "YOLOLayoutPreprocessor",
-    "PaddleDBNetPreprocessor"
+    "PaddleDBNetPreprocessor",
+    "LayoutLMPreprocessor",
 ]
