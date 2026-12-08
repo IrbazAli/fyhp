@@ -29,6 +29,80 @@ def load_canonical_rgb(image_path: str) -> Image.Image:
         return transposed.convert("RGB")
 
 
+def deskew_ledger_image(
+    image_path: str,
+    temp_dir: str,
+    max_angle_deg: float = 6.0,
+) -> Dict[str, Any]:
+    """
+    Estimates dominant horizontal ruling tilt via HoughLinesP on horizontal
+    morphology and rotates the canonical page straight if |angle| >= 0.35 deg.
+    Returns paths & metadata; caller cleans up temp_paths.
+    """
+    canonical = load_canonical_rgb(image_path)
+    w, h = canonical.size
+    img_np = np.array(canonical)
+
+    work_w = 640
+    work_h = max(64, int(round(h * (work_w / float(w)))))
+    work_np = cv2.resize(img_np, (work_w, work_h), interpolation=cv2.INTER_AREA if w > work_w else cv2.INTER_LINEAR)
+    gray = cv2.cvtColor(work_np, cv2.COLOR_RGB2GRAY)
+    bw = cv2.adaptiveThreshold(~gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY, 15, -2)
+    bw_d = cv2.dilate(bw, np.ones((2, 1), np.uint8), iterations=1)
+    h_morph = cv2.morphologyEx(
+        bw_d, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(20, work_w // 24), 1))
+    )
+
+    lines = cv2.HoughLinesP(
+        h_morph, 1, np.pi / 720.0, threshold=max(40, work_w // 8),
+        minLineLength=max(60, work_w // 4), maxLineGap=25
+    )
+
+    angle_deg = 0.0
+    if lines is not None and lines.size >= 4:
+        angles = []
+        weights = []
+        for x1, y1, x2, y2 in lines.reshape(-1, 4):
+            dx = float(x2 - x1)
+            dy = float(y2 - y1)
+            if abs(dx) < 1e-3:
+                continue
+            deg = math.degrees(math.atan2(dy, dx))
+            if abs(deg) <= max_angle_deg:
+                angles.append(deg)
+                weights.append(math.hypot(dx, dy))
+        if angles:
+            order = np.argsort(angles)
+            sorted_a = np.array(angles)[order]
+            sorted_w = np.array(weights)[order]
+            cum_w = np.cumsum(sorted_w)
+            med_idx = int(np.searchsorted(cum_w, 0.5 * cum_w[-1]))
+            angle_deg = float(sorted_a[min(med_idx, len(sorted_a) - 1)])
+
+    if abs(angle_deg) < 0.35:
+        return {
+            "deskewed_path": image_path,
+            "was_deskewed": False,
+            "angle_deg": round(angle_deg, 3),
+            "temp_paths": [],
+        }
+
+    mat = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle_deg, 1.0)
+    rotated = cv2.warpAffine(
+        img_np, mat, (w, h),
+        flags=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    out_path = os.path.join(temp_dir, f"deskew_{uuid.uuid4().hex[:8]}.png")
+    Image.fromarray(rotated).save(out_path, format="PNG")
+    return {
+        "deskewed_path": out_path,
+        "was_deskewed": True,
+        "angle_deg": round(angle_deg, 3),
+        "temp_paths": [out_path],
+    }
+
+
 def detect_horizontal_rulings(img_np: np.ndarray) -> Tuple[List[int], Optional[Tuple[int, int]]]:
     """
     Scale-invariant horizontal notebook ruling & printed header detector.
@@ -72,10 +146,17 @@ def detect_horizontal_rulings(img_np: np.ndarray) -> Tuple[List[int], Optional[T
 
     rulings = [int(round(y * scale_y)) for y in work_rulings]
 
-    # Detect printed red header band strictly near top of page (bounded by width, not panoramic height!)
-    max_hdr_work_y = min(int(work_h * 0.25), int(work_w * 0.34))
-    r, g, b = work_np[:, :, 0].astype(int), work_np[:, :, 1].astype(int), work_np[:, :, 2].astype(int)
-    red_mask = ((r - g > 8) & (r - b > 8) & (r > 70)).astype(np.uint8) * 255
+    # Detect printed red header band strictly near top of page (WB-compensated against paper tint)
+    max_hdr_work_y = min(int(work_h * 0.38), int(work_w * 0.44))
+    r, g, b = work_np[:, :, 0].astype(float), work_np[:, :, 1].astype(float), work_np[:, :, 2].astype(float)
+    rg_diff = r - g
+    rb_diff = r - b
+    paper_rg = float(np.median(rg_diff))
+    paper_rb = float(np.median(rb_diff))
+    red_mask = (
+        (((rg_diff > 8.0) & (rb_diff > 8.0)) | (((rg_diff - paper_rg) > 7.0) & ((rb_diff - paper_rb) > 7.0)))
+        & (r > 70)
+    ).astype(np.uint8) * 255
     rh_kern = cv2.getStructuringElement(cv2.MORPH_RECT, (max(20, work_w // 8), 1))
     rh_morph = cv2.morphologyEx(red_mask, cv2.MORPH_OPEN, rh_kern)
     row_proj = (rh_morph > 0).sum(axis=1)
@@ -298,6 +379,308 @@ def extract_amount_crop_for_row(
     out_path = os.path.join(temp_dir, f"amt_crop_{row_idx}_{uuid.uuid4().hex[:6]}.png")
     crop.save(out_path, format="PNG")
     return out_path
+
+
+def compute_active_row_bands(
+    canonical_img: Image.Image,
+    rulings: List[int],
+    header_bounds: Optional[Tuple[int, int]],
+) -> List[Tuple[int, int]]:
+    """
+    Computes ruling-aligned (y1, y2) row bands containing ink in the leftmost 42%
+    (Amount / Folio columns), skipping empty ruled notebook lines at top/bottom.
+    """
+    w, h = canonical_img.size
+    img_np = np.array(canonical_img)
+    body_top = (header_bounds[1] - int(h * 0.005)) if header_bounds else 0
+    body_rulings = [y for y in rulings if y >= body_top]
+    if header_bounds and (not body_rulings or body_rulings[0] - header_bounds[1] > int(w * 0.025)):
+        body_rulings = [max(0, header_bounds[1] - int(w * 0.008))] + body_rulings
+    elif not header_bounds and body_rulings and body_rulings[0] > int(w * 0.06):
+        body_rulings = [0] + body_rulings
+    if not body_rulings or h - body_rulings[-1] > int(w * 0.025):
+        body_rulings = body_rulings + [h]
+    body_rulings = _subdivide_missing_rulings(body_rulings, h)
+
+    gray = cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY)
+    bg = cv2.medianBlur(gray, 31)
+    ink = cv2.subtract(bg, gray) > 36
+    active_bands: List[Tuple[int, int]] = []
+    amt_x2 = int(w * 0.42)
+    for i in range(len(body_rulings) - 1):
+        ry1, ry2 = body_rulings[i], body_rulings[i + 1]
+        rh = ry2 - ry1
+        if rh < int(w * 0.018):
+            continue
+        iy1 = min(h - 2, int(round(ry1 + rh * 0.16)))
+        iy2 = max(iy1 + 2, int(round(ry2 - rh * 0.14)))
+        if float(ink[iy1:iy2, int(w * 0.04):amt_x2].mean()) > 0.014:
+            active_bands.append((ry1, ry2))
+    return active_bands
+
+
+def _resolve_row_band_y(
+    w: int,
+    h: int,
+    header_bounds: Optional[Tuple[int, int]],
+    row_idx: int,
+    total_rows: int,
+    active_bands: List[Tuple[int, int]],
+) -> Tuple[int, int]:
+    """Maps a logical table row index to (y1, y2) pixel coordinates."""
+    if len(active_bands) > 0 and row_idx < len(active_bands) and abs(len(active_bands) - total_rows) <= max(4, total_rows // 3):
+        return active_bands[row_idx]
+    if len(active_bands) >= 2:
+        span_top = active_bands[0][0]
+        span_bot = active_bands[-1][1]
+        step = (span_bot - span_top) / max(1, total_rows)
+        return int(span_top + row_idx * step), int(span_top + (row_idx + 1) * step)
+    body_top = header_bounds[1] if header_bounds else int(h * 0.12)
+    step = (int(h * 0.96) - body_top) / max(1, total_rows)
+    return int(body_top + row_idx * step), int(body_top + (row_idx + 1) * step)
+
+
+def extract_full_row_crop_for_row(
+    canonical_img: Image.Image,
+    rulings: List[int],
+    header_bounds: Optional[Tuple[int, int]],
+    row_idx: int,
+    total_rows: int,
+    temp_dir: str,
+    active_bands: Optional[List[Tuple[int, int]]] = None,
+) -> Optional[str]:
+    """
+    Extracts a high-resolution FULL-WIDTH horizontal row strip (0..W) for a flagged
+    row index using ink-active ruling bands with proportional fallback.
+    """
+    w, h = canonical_img.size
+    if active_bands is None:
+        active_bands = compute_active_row_bands(canonical_img, rulings, header_bounds)
+
+    y1, y2 = _resolve_row_band_y(w, h, header_bounds, row_idx, total_rows, active_bands)
+    row_h = max(12, y2 - y1)
+    pad_y = max(6, int(round(row_h * 0.12)))
+    crop_y1 = max(0, y1 - pad_y)
+    crop_y2 = min(h, y2 + pad_y)
+    if crop_y2 <= crop_y1 + 6:
+        return None
+
+    crop = canonical_img.crop((0, crop_y1, w, crop_y2))
+    if crop.height < 112:
+        crop = crop.resize((crop.width * 2, crop.height * 2), Image.Resampling.LANCZOS)
+
+    out_path = os.path.join(temp_dir, f"row_strip_{row_idx}_{uuid.uuid4().hex[:6]}.png")
+    crop.save(out_path, format="PNG")
+    return out_path
+
+
+def extract_folio_crop_for_row(
+    canonical_img: Image.Image,
+    rulings: List[int],
+    header_bounds: Optional[Tuple[int, int]],
+    col_bounds: Dict[str, Any],
+    row_idx: int,
+    total_rows: int,
+    temp_dir: str,
+    active_bands: Optional[List[Tuple[int, int]]] = None,
+) -> Optional[str]:
+    """
+    Extracts a high-resolution crop tightly bounded by the vertical red lines of the
+    narrow 'صفحہ' (Folio) column so neighboring Description numbers (e.g. '87') are
+    physically excluded while slashed folio numerals ('20/', '40/') remain crisp.
+    """
+    if not col_bounds.get("is_4col_roznamcha"):
+        return None
+    w, h = canonical_img.size
+    if active_bands is None:
+        active_bands = compute_active_row_bands(canonical_img, rulings, header_bounds)
+
+    y1, y2 = _resolve_row_band_y(w, h, header_bounds, row_idx, total_rows, active_bands)
+    row_h = max(12, y2 - y1)
+    pad_y = 2
+    crop_y1 = max(0, y1 - pad_y)
+    crop_y2 = min(h, y2 + pad_y)
+
+    # Slight 6px margin keeps the red vertical walls visible as hard anchors without nearby Urdu numbers
+    crop_x1 = max(0, int(col_bounds["amount_right"]) - 6)
+    crop_x2 = min(w, int(col_bounds["folio_right"]) + 6)
+    if crop_y2 <= crop_y1 + 6 or crop_x2 <= crop_x1 + 10:
+        return None
+
+    crop = canonical_img.crop((crop_x1, crop_y1, crop_x2, crop_y2))
+    scale = 3 if crop.height < 100 else 2
+    crop = crop.resize((crop.width * scale, crop.height * scale), Image.Resampling.LANCZOS)
+
+    out_path = os.path.join(temp_dir, f"folio_strip_{row_idx}_{uuid.uuid4().hex[:6]}.png")
+    crop.save(out_path, format="PNG")
+    return out_path
+
+
+def mask_margin_scratchpad(
+    image_path: str,
+    temp_dir: str,
+) -> Dict[str, Any]:
+    """
+    Pre-ViT Spatial Filter for 4-column Roznamcha ledgers:
+    Detects multi-line rough scratchpad calculation stacks inside the right-hand
+    'تاریخ' margin (dense stacked pen numbers spanning < 0.72 * row_pitch per item
+    or closed by a column-local sum underline), while strictly preserving genuine
+    row-aligned dates (e.g. '26-3-', '18-2') and '//' ditto marks.
+    Masks only confirmed scratchpad blocks with the local median paper color.
+    """
+    canonical = load_canonical_rgb(image_path)
+    w, h = canonical.size
+    img_np = np.array(canonical)
+    rulings, header_bounds = detect_horizontal_rulings(img_np)
+    col_bounds = detect_vertical_columns(img_np)
+
+    if not col_bounds.get("is_4col_roznamcha") or len(rulings) < 4:
+        return {
+            "masked_path": image_path,
+            "was_masked": False,
+            "masked_regions": [],
+            "col_bounds": col_bounds,
+            "rulings": rulings,
+            "header_bounds": header_bounds,
+            "temp_paths": [],
+        }
+
+    desc_right = int(col_bounds["desc_right"])
+    dx1 = desc_right + 10
+    dx2 = w - 4
+    mw = dx2 - dx1
+    if mw < 36:
+        return {
+            "masked_path": image_path,
+            "was_masked": False,
+            "masked_regions": [],
+            "col_bounds": col_bounds,
+            "rulings": rulings,
+            "header_bounds": header_bounds,
+            "temp_paths": [],
+        }
+
+    body_y = (header_bounds[1] + 4) if header_bounds else (rulings[0] + 4 if rulings else int(h * 0.25))
+    body_r = [y for y in rulings if y >= body_y]
+    gaps = [body_r[i + 1] - body_r[i] for i in range(len(body_r) - 1) if 18 <= (body_r[i + 1] - body_r[i]) <= h * 0.12]
+    med_row_h = float(np.median(gaps)) if gaps else max(32.0, h * 0.045)
+
+    gray = cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY)
+    bg = cv2.medianBlur(gray, 31)
+    diff = cv2.subtract(bg, gray)
+    roi_diff = diff[:, dx1:dx2]
+
+    # Isolate dark pen strokes (ignoring fainter blue/gray notebook rulings)
+    pen = (roi_diff > 52).astype(np.uint8) * 255
+    sub = pen[body_y:, :]
+
+    # Detect page-wide ruling slivers vs local underline bars
+    row_cnt = (sub > 0).sum(axis=1)
+    active = np.where(row_cnt >= 3)[0]
+    raw_lines: List[List[int]] = []
+    for y in active:
+        if not raw_lines or y - raw_lines[-1][1] > 4:
+            raw_lines.append([int(y), int(y)])
+        else:
+            raw_lines[-1][1] = int(y)
+
+    # Filter out thin notebook ruling residue spanning almost the whole margin width cleanly
+    pen_lines: List[Dict[str, Any]] = []
+    for ry1, ry2 in raw_lines:
+        lh = ry2 - ry1 + 1
+        band = sub[ry1:ry2 + 1, :]
+        xs = np.where(band.sum(axis=0) > 0)[0]
+        if len(xs) == 0:
+            continue
+        cw = int(xs[-1] - xs[0] + 1)
+        ink = int((band > 0).sum())
+        avg_thick = ink / max(1.0, float(cw))
+        is_notebook_rule = (cw >= mw * 0.78) and (lh <= max(7, int(med_row_h * 0.18))) and (avg_thick <= 3.6)
+        is_local_underline = (mw * 0.24 <= cw <= mw * 0.90) and (lh <= max(5, int(med_row_h * 0.12))) and not is_notebook_rule
+        if is_notebook_rule:
+            continue
+        pen_lines.append({
+            "y1": body_y + ry1,
+            "y2": body_y + ry2,
+            "x1": int(xs[0]),
+            "x2": int(xs[-1]),
+            "cw": cw,
+            "lh": lh,
+            "ink": ink,
+            "is_underline": is_local_underline,
+        })
+
+    # Cluster tightly stacked scratchpad lines (tighter than normal row pitch ~0.40 * med_row_h)
+    tight_gap = max(10, int(round(med_row_h * 0.40)))
+    total_gap = max(14, int(round(med_row_h * 0.58)))
+    clusters: List[List[Dict[str, Any]]] = []
+    for pl in pen_lines:
+        if not clusters:
+            clusters.append([pl])
+            continue
+        cur = clusters[-1]
+        gap = pl["y1"] - cur[-1]["y2"]
+        if gap <= tight_gap:
+            cur.append(pl)
+        elif len(cur) >= 3 and gap <= total_gap and pl["cw"] >= mw * 0.40 and not pl["is_underline"]:
+            # Capture trailing sum total written directly beneath an underline/ruling bar (e.g. 133700)
+            cur.append(pl)
+        else:
+            clusters.append([pl])
+
+    # Compute local paper median color inside the margin for clean neutral fill
+    out_np = img_np.copy()
+    masked_regions: List[Tuple[int, int, int, int]] = []
+    for cl in clusters:
+        if len(cl) < 3:
+            continue
+        y_top = cl[0]["y1"]
+        y_bot = cl[-1]["y2"]
+        span_h = y_bot - y_top + 1
+        cws = [c["cw"] for c in cl if not c["is_underline"]]
+        if not cws:
+            continue
+        med_cw = float(np.median(cws))
+        has_underline = any(c["is_underline"] for c in cl)
+        # Never touch ditto '//' columns (very narrow width < 28% of margin)
+        if med_cw < mw * 0.28:
+            continue
+        # Count stacked sub-lines vs notebook rows: scratchpads pack multiple lines tighter than row pitch
+        avg_pitch = span_h / max(1, len(cl) - 1)
+        is_dense_stack = (span_h >= 1.40 * med_row_h) and (avg_pitch <= 0.78 * med_row_h)
+        is_underlined_stack = has_underline and (len(cl) >= 3) and (med_cw >= mw * 0.32)
+        if is_dense_stack or is_underlined_stack:
+            my1 = max(body_y, y_top - 6)
+            my2 = min(h - 2, y_bot + 6)
+            mx1 = max(desc_right + 6, dx1 - 2)
+            mx2 = min(w - 2, dx2 + 2)
+            patch = out_np[my1:my2, mx1:mx2]
+            paper_rgb = np.percentile(patch.reshape(-1, 3), 80, axis=0).astype(np.uint8)
+            out_np[my1:my2, mx1:mx2] = paper_rgb
+            masked_regions.append((mx1, my1, mx2, my2))
+
+    if not masked_regions:
+        return {
+            "masked_path": image_path,
+            "was_masked": False,
+            "masked_regions": [],
+            "col_bounds": col_bounds,
+            "rulings": rulings,
+            "header_bounds": header_bounds,
+            "temp_paths": [],
+        }
+
+    out_path = os.path.join(temp_dir, f"masked_margin_{uuid.uuid4().hex[:8]}.png")
+    Image.fromarray(out_np).save(out_path, format="PNG")
+    return {
+        "masked_path": out_path,
+        "was_masked": True,
+        "masked_regions": masked_regions,
+        "col_bounds": col_bounds,
+        "rulings": rulings,
+        "header_bounds": header_bounds,
+        "temp_paths": [out_path],
+    }
 
 
 def _save_cell_crop(

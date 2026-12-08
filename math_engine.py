@@ -654,7 +654,7 @@ def validate_ledger_table(
         if state == "AFTER_PAID" and (is_blank_desc or _is_cash(desc)) and gross_val is not None and paid_val is not None:
             expected_net = round(gross_val - paid_val, 2)
             diff = round(abs(expected_net - parsed_amt), 2)
-            ok = diff <= tolerance or (abs(expected_net) > 0 and diff / abs(expected_net) <= relative_tolerance)
+            ok = diff <= tolerance
             if ok:
                 verified_blocks += 1
                 row_results.append({
@@ -732,7 +732,7 @@ def validate_ledger_table(
             # Genuine 1st blank-description row after >=1 named entries -> DAY_GROSS_CREDIT
             expected_sub = round(block_sum, 2)
             diff = round(abs(expected_sub - parsed_amt), 2)
-            ok = diff <= tolerance or (parsed_amt > 0 and diff / parsed_amt <= relative_tolerance)
+            ok = diff <= tolerance
             if ok:
                 verified_blocks += 1
                 row_results.append({
@@ -844,7 +844,7 @@ def validate_ledger_table(
             elif state == "AFTER_BALANCE" and _is_cash(desc) and net_val is not None:
                 # Cross-day carry-forward check: previous net balance should match next opening کیش
                 cf_diff = round(abs(net_val - parsed_amt), 2)
-                if cf_diff <= tolerance or (abs(net_val) > 0 and cf_diff / abs(net_val) <= relative_tolerance):
+                if cf_diff <= tolerance:
                     verified_blocks += 1
                 block_rows = [(idx, parsed_amt)]
                 block_sum = parsed_amt

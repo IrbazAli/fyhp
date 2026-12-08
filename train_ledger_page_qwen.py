@@ -1,14 +1,19 @@
 """
 train_ledger_page_qwen.py
 =============================================================================
-Aasaan Khata - Dedicated Full/Half-Page Ledger JSON QLoRA Trainer
-Trains ./ledger_page_adapter directly on Base Qwen2.5-VL-7B-Instruct (isolated
-from PUCIT prose / word crops) using HITL-verified ledger pages built by
-build_ledger_page_dataset.py.
+Aasaan Khata — Full/Half-Page Ledger CoT + Vision+Merger+LLM LoRA Trainer
+
+Trains ./ledger_page_adapter on Base Qwen2.5-VL-7B-Instruct (isolated from
+PUCIT prose / single-word crops) using HITL-verified CoT + Hard-Negative
+pages built by build_ledger_page_dataset.py:
+  - Adapts LLM (layers 0..27) + Top ViT Blocks (20..31) + Vision-Language Merger
+  - Supports r=32, alpha=64 LoRA at up to 2.0 MP resolution on RTX 4000 Ada (20 GB)
+  - Supports 2-Stage Curriculum: Stage 1 (Real + Hard-Negatives) -> Stage 2 (Real Polish)
+  - Writes ledger_cot_config.json so server.py auto-enables <think> decoding
 
 Usage:
   ./venv/bin/python build_ledger_page_dataset.py
-  ./venv/bin/python train_ledger_page_qwen.py --epochs 6
+  ./venv/bin/python train_ledger_page_qwen.py --two_stage
 =============================================================================
 """
 
@@ -29,14 +34,22 @@ from transformers import (
     TrainingArguments,
     Trainer,
 )
-from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
 from qwen_vl_utils import process_vision_info
 
 
-class LedgerPageJSONDataset(Dataset):
-    """Dataset of full/half-page deskewed ledger images paired with structured JSON targets."""
+LLM_ONLY_MODULES = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+VISION_MERGER_LLM_REGEX = (
+    r"(?:.*model\.layers\.\d+\.(?:self_attn\.(?:q_proj|k_proj|v_proj|o_proj)|mlp\.(?:gate_proj|up_proj|down_proj))"
+    r"|.*visual\.blocks\.(?:2[0-9]|3[01])\.(?:attn\.(?:qkv|proj)|mlp\.(?:gate_proj|up_proj|down_proj))"
+    r"|.*visual\.merger\.mlp\.[02])$"
+)
 
-    def __init__(self, json_path: str, processor, max_pixels: int = 1284505, min_pixels: int = 3136):
+
+class LedgerPageJSONDataset(Dataset):
+    """Dataset of deskewed/hard-negative ledger pages paired with <think> + JSON targets."""
+
+    def __init__(self, json_path: str, processor, max_pixels: int = 2000000, min_pixels: int = 3136):
         self.processor = processor
         self.max_pixels = max_pixels
         self.min_pixels = min_pixels
@@ -58,7 +71,7 @@ class LedgerPageJSONDataset(Dataset):
             image = (transposed if transposed is not None else raw_img).convert("RGB")
 
         user_prompt = conversations[0]["content"].replace("<image>\n", "").strip()
-        assistant_json = conversations[1]["content"]
+        assistant_target = conversations[1]["content"]
 
         messages = [
             {
@@ -68,7 +81,7 @@ class LedgerPageJSONDataset(Dataset):
                     {"type": "text", "text": user_prompt},
                 ],
             },
-            {"role": "assistant", "content": assistant_json},
+            {"role": "assistant", "content": assistant_target},
         ]
 
         text = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
@@ -134,14 +147,58 @@ class LedgerDataCollator:
         return batch
 
 
+def _detect_cot_in_dataset(rows: list) -> bool:
+    for r in rows[:10]:
+        convs = r.get("conversations") or []
+        if len(convs) >= 2 and "<think>" in str(convs[1].get("content", "")):
+            return True
+    return False
+
+
+def _run_stage(model, processor, json_path: str, out_dir: str, epochs: int, lr: float, max_pixels: int, max_steps: int = -1):
+    dataset = LedgerPageJSONDataset(json_path, processor, max_pixels=max_pixels)
+    collator = LedgerDataCollator(processor.tokenizer.pad_token_id)
+    train_args = TrainingArguments(
+        output_dir=out_dir,
+        num_train_epochs=epochs,
+        max_steps=max_steps,
+        per_device_train_batch_size=1,
+        gradient_accumulation_steps=8,
+        learning_rate=lr,
+        warmup_steps=3,
+        lr_scheduler_type="cosine",
+        bf16=True,
+        optim="paged_adamw_8bit",
+        logging_steps=1,
+        save_strategy="epoch" if max_steps < 0 else "no",
+        save_total_limit=2,
+        gradient_checkpointing=True,
+        gradient_checkpointing_kwargs={"use_reentrant": False},
+        remove_unused_columns=False,
+        report_to="none",
+    )
+    trainer = Trainer(model=model, args=train_args, train_dataset=dataset, data_collator=collator)
+    trainer.train()
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Train dedicated Full-Page Ledger JSON LoRA adapter.")
+    parser = argparse.ArgumentParser(description="Train dedicated Full-Page Ledger CoT + Vision/Merger/LLM LoRA adapter.")
     parser.add_argument("--model_path", default="./qwen2.5-vl-7b")
     parser.add_argument("--train_json", default="./dataset/train_ledger_pages.json")
+    parser.add_argument("--real_json", default="./dataset/train_ledger_pages_real.json")
     parser.add_argument("--output_dir", default="./ledger_page_adapter")
-    parser.add_argument("--epochs", type=int, default=6)
+    parser.add_argument("--epochs", type=int, default=4)
+    parser.add_argument("--polish_epochs", type=int, default=2)
     parser.add_argument("--lr", type=float, default=1e-4)
-    parser.add_argument("--max_pixels", type=int, default=1284505)
+    parser.add_argument("--polish_lr", type=float, default=3e-5)
+    parser.add_argument("--rank", type=int, default=32)
+    parser.add_argument("--alpha", type=int, default=64)
+    parser.add_argument("--max_pixels", type=int, default=2000000)
+    parser.add_argument("--quant", type=int, choices=[4, 8], default=4)
+    parser.add_argument("--llm_only", action="store_true", help="Disable ViT + Merger LoRA and train LLM only.")
+    parser.add_argument("--two_stage", action="store_true", help="Stage 1 (augmented+real) then Stage 2 (real-only polish).")
+    parser.add_argument("--min_real_pages", type=int, default=5)
+    parser.add_argument("--dry_run", action="store_true", help="Run 1 step memory/gradient check without saving adapter.")
     args = parser.parse_args()
 
     if not os.path.exists(args.train_json):
@@ -150,60 +207,91 @@ def main():
         )
     with open(args.train_json, "r", encoding="utf-8") as f:
         rows = json.load(f)
-    if len(rows) < 5:
+
+    real_rows = rows
+    if os.path.exists(args.real_json):
+        with open(args.real_json, "r", encoding="utf-8") as f:
+            real_rows = json.load(f)
+
+    unique_real = len({r.get("sha256") or r.get("image") for r in real_rows})
+    if not args.dry_run and unique_real < args.min_real_pages:
         raise ValueError(
-            f"Found only {len(rows)} verified page(s) in {args.train_json}. "
-            "Collect at least 15-30 HITL-verified ledger pages via 'Save HITL Corrections' before training."
+            f"Found only {unique_real} unique verified page(s). "
+            f"Collect at least {args.min_real_pages} (recommended 20-30) HITL-verified ledger pages before training."
         )
 
-    bnb_config = BitsAndBytesConfig(
-        load_in_4bit=True,
-        bnb_4bit_use_double_quant=True,
-        bnb_4bit_quant_type="nf4",
-        bnb_4bit_compute_dtype=torch.bfloat16,
-    )
+    use_think = _detect_cot_in_dataset(rows)
+    if args.quant == 8:
+        bnb_config = BitsAndBytesConfig(
+            load_in_8bit=True,
+            llm_int8_threshold=6.0,
+            llm_int8_skip_modules=["visual", "lm_head"],
+        )
+    else:
+        bnb_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.bfloat16,
+        )
+
     processor = AutoProcessor.from_pretrained(args.model_path)
     model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
         args.model_path,
+        dtype=torch.bfloat16,
         quantization_config=bnb_config,
-        device_map="auto",
+        attn_implementation="sdpa",
+        device_map={"": 0} if torch.cuda.is_available() else "auto",
     )
-    model = prepare_model_for_kbit_training(model)
+    model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
+    model.enable_input_require_grads()
 
+    targets = LLM_ONLY_MODULES if args.llm_only else VISION_MERGER_LLM_REGEX
     lora_cfg = LoraConfig(
-        r=16,
-        lora_alpha=32,
+        r=args.rank,
+        lora_alpha=args.alpha,
         lora_dropout=0.05,
         bias="none",
         task_type="CAUSAL_LM",
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+        target_modules=targets,
     )
     model = get_peft_model(model, lora_cfg)
     model.print_trainable_parameters()
 
-    dataset = LedgerPageJSONDataset(args.train_json, processor, max_pixels=args.max_pixels)
-    collator = LedgerDataCollator(processor.tokenizer.pad_token_id)
+    if args.dry_run:
+        _run_stage(
+            model, processor, args.train_json, "/tmp/ledger_dry_run",
+            epochs=1, lr=args.lr, max_pixels=args.max_pixels, max_steps=1,
+        )
+        print("[LedgerPageTrainer] Dry-run 1-step forward/backward succeeded cleanly.")
+        return
 
-    train_args = TrainingArguments(
-        output_dir=args.output_dir,
-        num_train_epochs=args.epochs,
-        per_device_train_batch_size=1,
-        gradient_accumulation_steps=8,
-        learning_rate=args.lr,
-        bf16=True,
-        logging_steps=1,
-        save_strategy="epoch",
-        save_total_limit=2,
-        gradient_checkpointing=True,
-        remove_unused_columns=False,
-        report_to="none",
-    )
+    _run_stage(model, processor, args.train_json, args.output_dir, epochs=args.epochs, lr=args.lr, max_pixels=args.max_pixels)
 
-    trainer = Trainer(model=model, args=train_args, train_dataset=dataset, data_collator=collator)
-    trainer.train()
+    if args.two_stage and os.path.exists(args.real_json) and len(real_rows) >= 1:
+        print("[LedgerPageTrainer] Starting Stage 2 real-only polishing pass...")
+        _run_stage(
+            model, processor, args.real_json, args.output_dir,
+            epochs=args.polish_epochs, lr=args.polish_lr, max_pixels=args.max_pixels,
+        )
+
     model.save_pretrained(args.output_dir)
     processor.save_pretrained(args.output_dir)
-    print(f"[LedgerPageTrainer] Saved dedicated full-page LoRA adapter to {args.output_dir}")
+    with open(os.path.join(args.output_dir, "ledger_cot_config.json"), "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "use_think": use_think,
+                "rank": args.rank,
+                "alpha": args.alpha,
+                "train_vision": not args.llm_only,
+                "quant": args.quant,
+                "max_pixels": args.max_pixels,
+                "unique_real_pages": unique_real,
+            },
+            f,
+            indent=2,
+        )
+    print(f"[LedgerPageTrainer] Saved dedicated full-page CoT+Vision LoRA adapter to {args.output_dir}")
 
 
 if __name__ == "__main__":

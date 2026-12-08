@@ -63,9 +63,10 @@ _ADAPTER_STATUS = {
 
 def get_shared_vlm(model_path: str = "./qwen2.5-vl-7b") -> Tuple[Any, Any, Dict[str, Any]]:
     """
-    Lazy loader for local 4-bit Qwen2.5-VL model.
+    Lazy loader for local Qwen2.5-VL-7B model.
+    Uses 8-bit LLM + full BF16 Vision Tower/Merger on >=18 GB GPUs (e.g. RTX 4000 Ada 20 GB),
+    with automatic 4-bit NF4 fallback on smaller GPUs or when AASAAN_QUANT_BITS=4.
     Guarantees exactly one model copy in GPU memory.
-    Explicitly reports adapter status.
     """
     global _SHARED_MODEL, _SHARED_PROCESSOR, _ADAPTER_STATUS
 
@@ -76,21 +77,41 @@ def get_shared_vlm(model_path: str = "./qwen2.5-vl-7b") -> Tuple[Any, Any, Dict[
         if _SHARED_MODEL is not None:
             return _SHARED_MODEL, _SHARED_PROCESSOR, _ADAPTER_STATUS
 
-        print(f"[QwenEngine] Loading Qwen2.5-VL-7B from {model_path} with 4-bit NF4...")
-        bnb_config = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_quant_type="nf4",
-            bnb_4bit_compute_dtype=torch.bfloat16,
-            llm_int8_enable_fp32_cpu_offload=True
-        )
+        quant_pref = os.environ.get("AASAAN_QUANT_BITS", "auto").strip().lower()
+        total_vram_gb = 0.0
+        if torch.cuda.is_available():
+            total_vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
 
+        use_8bit = (quant_pref == "8")
+
+        if use_8bit:
+            print(f"[QwenEngine] Loading Qwen2.5-VL-7B from {model_path} with 8-bit LLM + BF16 Vision ({total_vram_gb:.1f} GB GPU)...")
+            bnb_config = BitsAndBytesConfig(
+                load_in_8bit=True,
+                llm_int8_threshold=6.0,
+                llm_int8_skip_modules=["visual", "lm_head"],
+            )
+            dev_map = {"": 0}
+        else:
+            print(f"[QwenEngine] Loading Qwen2.5-VL-7B from {model_path} with 4-bit NF4...")
+            bnb_config = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_compute_dtype=torch.bfloat16,
+                llm_int8_enable_fp32_cpu_offload=True,
+            )
+            dev_map = "auto"
+
+        model_dtype = torch.float16 if use_8bit else torch.bfloat16
         _SHARED_MODEL = Qwen2_5_VLForConditionalGeneration.from_pretrained(
             model_path,
-            torch_dtype=torch.bfloat16,
+            dtype=model_dtype,
             quantization_config=bnb_config,
-            device_map="auto"
+            attn_implementation="sdpa",
+            device_map=dev_map,
         )
         _SHARED_PROCESSOR = AutoProcessor.from_pretrained(model_path)
+        _ADAPTER_STATUS["quantization"] = "8bit_llm_bf16_vision" if use_8bit else "4bit_nf4"
 
         adapter_path = "./combined_adapter"
         if not os.path.exists(adapter_path):

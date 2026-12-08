@@ -16,7 +16,7 @@ import re
 import uuid
 import hashlib
 import contextlib
-from typing import Optional
+from typing import Optional, Tuple
 from datetime import datetime, timezone
 from flask import Flask, request, jsonify, send_from_directory
 from werkzeug.utils import secure_filename
@@ -35,8 +35,12 @@ from qwen_vl_utils import process_vision_info
 from math_engine import validate_ledger_table, clean_numeric_string, solve_block_with_beams, is_hallucinated_number_str
 from ledger_page_preprocessor import (
     deskew_ledger_image,
+    mask_margin_scratchpad,
     split_tall_ledger_image,
     extract_full_row_crop_for_row,
+    extract_folio_crop_for_row,
+    compute_active_row_bands,
+    detect_vertical_columns,
     load_canonical_rgb,
     detect_horizontal_rulings,
 )
@@ -117,24 +121,36 @@ STANDARD_COLUMNS = [
 ]
 
 
-def _build_ledger_prompt(context_date: str = "") -> str:
+def _build_ledger_prompt(context_date: str = "", reflexion_hint: str = "", use_think: bool = False) -> str:
     """Builds a concise, Amount-anchored Urdu ledger extraction prompt without real data anchors."""
     date_ctx = (
         f"\nCONTEXT FROM TOP HALF: Last active date above was '{context_date}'. "
         "Inherit it if opening rows have no new date.\n"
         if context_date else ""
     )
+    reflex_ctx = (
+        f"\nCRITICAL RE-EXAMINATION (Pass-1 Audit Mismatch):\n{reflexion_hint}\n"
+        "Re-read the entire image carefully from top to bottom. Anchor strictly on the leftmost 'رقم روپیہ' column, "
+        "verify row-by-row additions and subtractions, and completely ignore right-margin scratchpad calculations.\n"
+        if reflexion_hint else ""
+    )
+    think_ctx = (
+        "\nFirst write a brief <think>...</think> spatial & arithmetic verification block checking column walls (L->R: Amount | Folio | Description | Date), "
+        "ignoring any right-margin scratchpad blocks, and verifying subtotal additions and balance subtractions. Then output valid JSON.\n"
+        if use_think else
+        "\nOutput valid JSON only without markdown explanation."
+    )
     return (
         "Transcribe EVERY ruled row that has an amount under the leftmost 'رقم روپیہ' (Amount) column into valid JSON, "
         "one horizontal line at a time from top to bottom (including total/خرچ/کیش rows below horizontal lines).\n"
-        f"{date_ctx}\n"
+        f"{date_ctx}{reflex_ctx}\n"
         "RULES:\n"
         "1. Anchor every object on its leftmost 'رقم روپیہ' (Amount) first, then align 'صفحہ', 'تفصیل آمدن', and 'تاریخ' on that exact same ruled line.\n"
         "2. LONG CLOSING DASH (— / -): A long horizontal dash at the end of any cell marks the end of that entry — ignore it (never read it as a digit, dot, or minus sign).\n"
         "3. STRICT URDU & DITTO MARKS (//): Transcribe 'تفصیل آمدن' strictly in original handwritten Urdu Nastaliq (never translate to English). Whenever faint double-slash '//' or quote ',,' ditto marks appear under a name, MUST output \"//\" (never output \"\" if ditto marks are visible). Output \"\" ONLY on truly blank total/summary rows.\n"
-        "4. FOLIO ('صفحہ'): Narrow middle column (page number, 'Nil', or \"\"). Never put rupee amounts in 'صفحہ'.\n"
+        "4. FOLIO ('صفحہ'): Narrow middle column strictly inside the two vertical red borders (page number, 'Nil', or \"\"). Never pick numbers written inside 'تفصیل آمدن' (right of the Folio border) or rupees from 'رقم روپیہ'.\n"
         "5. IGNORE MARGIN SCRATCHPAD: Rough vertical calculations inside the right 'تاریخ' margin are NOT table rows.\n\n"
-        "Output valid JSON only with this exact key order:\n"
+        "Output format with this exact key order:\n"
         "{\n"
         "  \"entries\": [\n"
         "    {\n"
@@ -145,7 +161,7 @@ def _build_ledger_prompt(context_date: str = "") -> str:
         "    }\n"
         "  ]\n"
         "}\n"
-        "Output valid JSON only without markdown explanation."
+        f"{think_ctx}"
     )
 
 
@@ -164,20 +180,43 @@ def _trim_cyclic_entry_loops(entries: list) -> list:
 
 def _parse_ledger_json(raw_output: str) -> dict:
     """
-    Parses JSON from VLM output supporting both object {"entries": [...]}
-    and top-level array [...], with stack-based truncation recovery and loop trimming.
+    Parses JSON from VLM output supporting optional <think>...</think> CoT traces,
+    object {"entries": [...]} and top-level array [...], with loop trimming.
     """
-    parsed = parse_json_from_model_output(raw_output)
+    thinking_trace = ""
+    json_payload = raw_output
+    m_think = re.search(r'<think>([\s\S]*?)</think>', raw_output)
+    if m_think:
+        thinking_trace = m_think.group(1).strip()
+        json_payload = raw_output[m_think.end():].strip()
+    elif "<think>" in raw_output and "{" in raw_output:
+        # Handle unclosed <think> followed by JSON
+        first_brace = raw_output.find("{")
+        thinking_trace = raw_output[:first_brace].replace("<think>", "").strip()
+        json_payload = raw_output[first_brace:].strip()
+
+    parsed = parse_json_from_model_output(json_payload)
     if isinstance(parsed, list):
         entries = _trim_cyclic_entry_loops([e for e in parsed if isinstance(e, (dict, list))])
-        return {"detected_fields": STANDARD_COLUMNS, "entries": entries}
+        out = {"detected_fields": STANDARD_COLUMNS, "entries": entries}
+        if thinking_trace:
+            out["thinking_trace"] = thinking_trace
+        return out
     if isinstance(parsed, dict):
         if "entries" in parsed and isinstance(parsed["entries"], list):
             parsed["entries"] = _trim_cyclic_entry_loops(parsed["entries"])
+            if thinking_trace:
+                parsed["thinking_trace"] = thinking_trace
             return parsed
         if "rows" in parsed and isinstance(parsed["rows"], list):
-            return {"detected_fields": STANDARD_COLUMNS, "entries": _trim_cyclic_entry_loops(parsed["rows"])}
-    return {"detected_fields": STANDARD_COLUMNS, "entries": []}
+            out = {"detected_fields": STANDARD_COLUMNS, "entries": _trim_cyclic_entry_loops(parsed["rows"])}
+            if thinking_trace:
+                out["thinking_trace"] = thinking_trace
+            return out
+    out = {"detected_fields": STANDARD_COLUMNS, "entries": []}
+    if thinking_trace:
+        out["thinking_trace"] = thinking_trace
+    return out
 
 
 def _disable_adapter_ctx(model):
@@ -221,6 +260,7 @@ def _get_column_allowed_masks(tokenizer) -> dict:
         "folio": torch.zeros(total_vocab, dtype=torch.bool),
         "date": torch.zeros(total_vocab, dtype=torch.bool),
         "desc": torch.zeros(total_vocab, dtype=torch.bool),
+        "close_str": torch.zeros(total_vocab, dtype=torch.bool),
     }
 
     delim_re = re.compile(r'^[\s,}\]]*$')
@@ -251,7 +291,7 @@ def _get_column_allowed_masks(tokenizer) -> dict:
         if desc_re.match(val_part):
             masks["desc"][tid] = True
 
-    # Ensure bare closing quote '"' is always unmasked in every column
+    # Ensure bare closing quote '"' is always unmasked in every column (and is the ONLY token in close_str)
     for q_tid in tokenizer.encode('"', add_special_tokens=False):
         for m in masks.values():
             m[q_tid] = True
@@ -260,11 +300,22 @@ def _get_column_allowed_masks(tokenizer) -> dict:
     return masks
 
 
-def _detect_active_json_field(gen_text: str) -> str:
+def _detect_active_json_field_and_val(gen_text: str) -> Tuple[str, str]:
     """
-    Lightweight JSON string scanner: returns 'amount' | 'folio' | 'desc' | 'date'
-    if the LM decoder is currently inside that field's string value, else None.
+    Lightweight <think>-aware JSON string scanner:
+    Returns ('', '') inside <think>...</think> reasoning so CoT stays unconstrained, else
+    returns (field_key, partial_value_so_far) for the currently open JSON value string.
     """
+    if "<think>" in gen_text:
+        if "</think>" not in gen_text:
+            return "", ""
+        gen_text = gen_text.split("</think>", 1)[1]
+
+    first_brace = gen_text.find("{")
+    if first_brace == -1:
+        return "", ""
+    gen_text = gen_text[first_brace:]
+
     in_str = False
     escape = False
     expect_val = False
@@ -302,24 +353,30 @@ def _detect_active_json_field(gen_text: str) -> str:
                 expect_val = False
 
     if not in_str or not expect_val:
-        return ""
+        return "", ""
 
+    cur_val = "".join(buf)
     mapped = _map_key_to_standard(last_key)
     if mapped == "رقم روپیہ (Amount Rs)":
-        return "amount"
+        return "amount", cur_val
     if mapped == "صفحہ (Folio)":
-        return "folio"
+        return "folio", cur_val
     if mapped == "تاریخ (Date)":
-        return "date"
+        return "date", cur_val
     if mapped == "تفصیل آمدن (Description / Particulars)":
-        return "desc"
-    return ""
+        return "desc", cur_val
+    return "", ""
+
+
+def _detect_active_json_field(gen_text: str) -> str:
+    """Returns 'amount' | 'folio' | 'desc' | 'date' if inside that JSON value, else ''."""
+    return _detect_active_json_field_and_val(gen_text)[0]
 
 
 class LedgerColumnLogitsProcessor(LogitsProcessor):
     """
     LM-side token constraint (ViT untouched): restricts generated value tokens per
-    JSON column (Amount=digits/ops, Folio=Nil/digits, Date=digits/date-seps, Desc=Urdu).
+    JSON column and enforces per-cell length/word bounds so stutter loops close cleanly.
     """
 
     def __init__(self, tokenizer, prompt_len: int):
@@ -334,13 +391,25 @@ class LedgerColumnLogitsProcessor(LogitsProcessor):
             if gen_ids.numel() == 0:
                 continue
             gen_text = self.tokenizer.decode(gen_ids, skip_special_tokens=True)
-            field = _detect_active_json_field(gen_text)
+            field, cur_val = _detect_active_json_field_and_val(gen_text)
             if not field:
                 continue
-            key = (field, scores.device, scores.shape[-1])
+
+            # Emergency runaway-cell closure only if a single field exceeds generous char caps
+            mask_name = field
+            if field == "desc" and len(cur_val) >= 96:
+                mask_name = "close_str"
+            elif field == "amount" and len(cur_val) >= 24:
+                mask_name = "close_str"
+            elif field == "folio" and len(cur_val) >= 12:
+                mask_name = "close_str"
+            elif field == "date" and len(cur_val) >= 14:
+                mask_name = "close_str"
+
+            key = (mask_name, scores.device, scores.shape[-1])
             disallowed = self.device_masks.get(key)
             if disallowed is None:
-                m = self.cpu_masks[field]
+                m = self.cpu_masks[mask_name]
                 if m.numel() < scores.shape[-1]:
                     padded = torch.zeros(scores.shape[-1], dtype=torch.bool)
                     padded[:m.numel()] = m
@@ -353,15 +422,36 @@ class LedgerColumnLogitsProcessor(LogitsProcessor):
         return scores
 
 
+def _ledger_adapter_uses_think(model_dir: str) -> bool:
+    """Returns True if trained ledger_page_adapter was built with <think> CoT traces."""
+    cfg_path = os.path.join(model_dir, "ledger_cot_config.json")
+    if os.path.exists(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                return bool(json.load(f).get("use_think"))
+        except Exception:
+            return False
+    return False
+
+
 def _run_single_page_vlm(
     image_path: str,
     context_date: str = "",
     use_base_model: bool = False,
     max_pixels: int = 1605632,
+    reflexion_hint: str = "",
 ) -> dict:
-    """Runs a single deterministic Qwen2.5-VL pass on a deskewed full/half-page image."""
+    """Runs a deterministic Qwen2.5-VL pass on a deskewed/masked ledger page image."""
     model, processor = get_vlm()
-    prompt = _build_ledger_prompt(context_date=context_date)
+    has_page_adapter = hasattr(model, "peft_config") and "ledger_page" in model.peft_config
+    use_think = (not use_base_model) and has_page_adapter and _ledger_adapter_uses_think(
+        os.path.join(BASE_DIR, "ledger_page_adapter")
+    )
+    prompt = _build_ledger_prompt(
+        context_date=context_date,
+        reflexion_hint=reflexion_hint,
+        use_think=use_think,
+    )
     messages = [
         {
             "role": "user",
@@ -391,22 +481,23 @@ def _run_single_page_vlm(
 
     if use_base_model:
         ctx = _disable_adapter_ctx(model)
-    elif hasattr(model, "peft_config") and "ledger_page" in model.peft_config:
+    elif has_page_adapter:
         ctx = _use_adapter_ctx(model, "ledger_page")
     else:
         ctx = contextlib.nullcontext()
 
     prompt_len = inputs["input_ids"].shape[1]
     logits_processors = LogitsProcessorList([LedgerColumnLogitsProcessor(processor.tokenizer, prompt_len)])
+    max_new = 2560 if use_think else 2048
 
     with GPU_GENERATION_LOCK:
         with ctx:
             with torch.inference_mode():
                 generated_ids = model.generate(
                     **inputs,
-                    max_new_tokens=2048,
+                    max_new_tokens=max_new,
                     do_sample=False,
-                    repetition_penalty=1.03,
+                    repetition_penalty=1.05,
                     logits_processor=logits_processors,
                 )
 
@@ -419,7 +510,7 @@ def _run_single_page_vlm(
     parsed = _parse_ledger_json(raw_output)
     parsed["adapter_used"] = (
         "base" if use_base_model
-        else ("ledger_page" if (hasattr(model, "peft_config") and "ledger_page" in model.peft_config) else "combined_adapter")
+        else ("ledger_page" if has_page_adapter else "combined_adapter")
     )
     return parsed
 
@@ -601,20 +692,7 @@ def _resolve_and_format_rows(raw_entries: list) -> list:
             folio_val, amt_val = amt_val, folio_val
 
         # Strict Folio sanitizer: only 'Nil', '-', numeric page (< 1000), or ditto '//'
-        if is_ditto_only(folio_val):
-            folio_val = prev_folio if prev_folio else ""
-        elif folio_val in ("—", "-"):
-            folio_val = ""
-        elif re.search(r'(?:\bN/?[ILil2Aa]\b|\bnil\b|نل|N/ا)', folio_val, re.IGNORECASE):
-            folio_val = "Nil"
-            prev_folio = "Nil"
-        else:
-            f_ascii = _to_ascii_digits(folio_val).strip()
-            if re.fullmatch(r'\d{1,3}', f_ascii):
-                folio_val = f_ascii
-                prev_folio = f_ascii
-            else:
-                folio_val = ""
+        folio_val, prev_folio = _sanitize_folio_value(folio_val, prev_folio)
 
         # Strict Name/Description sanitizer + Ditto Rules (first 2 words only)
         if is_ditto_only(desc_val) or re.match(r'^[\s"\']*(?://|،،|\'\'|""|,,)', desc_val):
@@ -685,22 +763,196 @@ def _resolve_and_format_rows(raw_entries: list) -> list:
     return table_rows
 
 
+def _validation_penalty_tuple(validation: dict) -> tuple:
+    """Lower tuple is strictly better: prioritizes valid math, fewer flagged rows, and smaller residual diff."""
+    if not validation:
+        return (1, 999, 1e9, 0)
+    flagged = validation.get("flagged_rows") or []
+    row_results = validation.get("row_results") or []
+    total_diff = 0.0
+    valid_rows = 0
+    for rr in row_results:
+        if rr.get("is_valid"):
+            valid_rows += 1
+        exp_v = rr.get("expected_value")
+        act_v = rr.get("actual_value")
+        if isinstance(exp_v, (int, float)) and isinstance(act_v, (int, float)):
+            total_diff += abs(float(exp_v) - float(act_v))
+    return (
+        0 if validation.get("is_valid") else 1,
+        len(flagged),
+        round(total_diff, 2),
+        -valid_rows,
+    )
+
+
+def _sanitize_folio_value(raw_folio: str, prev_folio: str = "") -> Tuple[str, str]:
+    """
+    Shared strict Folio sanitizer ('Nil', 1-3 digit page, ditto '//', or '').
+    Returns (cleaned_folio, updated_prev_folio).
+    """
+    _trans = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+    s = re.sub(r'(?<!/)/\s*[-—_=]*$', '', str(raw_folio or "").strip())
+    s = re.sub(r'[\s\-—_=.,]+$', '', s).strip()
+    if not s or s.upper() in ("EMPTY", "NONE", "N/A", "NULL") or s in ("—", "-"):
+        return "", prev_folio
+    if re.fullmatch(r'(?:/+|[\'"،،,]+)', s):
+        return (prev_folio if prev_folio else ""), prev_folio
+    if re.search(r'(?:\bN/?[ILil2Aa]\b|\bnil\b|نل|N/ا)', s, re.IGNORECASE):
+        return "Nil", "Nil"
+    # Ignore trailing diagonal slash inside folio cell (e.g. '20/' -> '20', '40/' -> '40')
+    s_ascii = s.translate(_trans).strip().rstrip("/\\").strip()
+    if re.fullmatch(r'\d{1,3}', s_ascii):
+        return s_ascii, s_ascii
+    return "", prev_folio
+
+
+def _reread_suspicious_folios(image_path: str, raw_entries: list, table_rows: list) -> dict:
+    """
+    Pillar 4b — Red-Walled Folio Strip Verification:
+    On 4-column Roznamcha ledgers, crops ONLY [amount_right - 6 .. folio_right + 6] for rows where:
+      (a) Folio came back blank on a named transaction row that visibly has pen ink in Folio, OR
+      (b) Raw Description contains digits near the border (e.g. 'مونگ پھلی - 87' risking cross-border swap).
+    """
+    summary = {"checked_rows": [], "updated_rows": {}}
+    if not raw_entries or not table_rows:
+        return summary
+
+    import cv2
+    import numpy as np
+    canonical = load_canonical_rgb(image_path)
+    img_np = np.array(canonical)
+    col_bounds = detect_vertical_columns(img_np)
+    if not col_bounds.get("is_4col_roznamcha"):
+        return summary
+
+    rulings, header_bounds = detect_horizontal_rulings(img_np)
+    active_bands = compute_active_row_bands(canonical, rulings, header_bounds)
+    # Require near-1:1 ruling alignment; never blindly interpolate Folio crops across misaligned pages
+    if not active_bands or abs(len(active_bands) - len(table_rows)) > 3:
+        return summary
+
+    # Measure ink inside the narrow Folio walls to avoid querying genuinely blank cells
+    gray = cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY)
+    bg = cv2.medianBlur(gray, 31)
+    pen = cv2.subtract(bg, gray) > 45
+    fx1 = min(canonical.width - 2, int(col_bounds["amount_right"]) + 4)
+    fx2 = min(canonical.width - 1, int(col_bounds["folio_right"]) - 4)
+
+    summary_keywords = ("کیش", "خرچ", "کل", "میزان", "بقایا", "ٹوٹل", "حاضر")
+    _trans = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+    temp_strips = []
+    batch_pairs = []
+    batch_idxs = []
+    folio_prompt = (
+        "This cropped ledger cell shows ONLY the narrow 'صفحہ' (Folio) column between two vertical red borders. "
+        "Ignore horizontal blue lines or a diagonal slash '/'. "
+        "If no handwritten number or 'Nil' is inside the red borders, output EMPTY. "
+        "Otherwise output ONLY the single page number (1 to 3 digits) or 'Nil'."
+    )
+
+    try:
+        n_rows = min(len(table_rows), len(raw_entries))
+        for idx in range(n_rows):
+            if len(batch_idxs) >= 8:
+                break
+            row = table_rows[idx]
+            desc = str(row[1] or "").strip()
+            folio = str(row[2] or "").strip()
+            if not desc or any(k in desc for k in summary_keywords):
+                continue
+
+            raw_norm = _normalize_entry_dict(raw_entries[idx])
+            raw_desc = raw_norm["تفصیل آمدن (Description / Particulars)"].translate(_trans)
+            has_border_digits = bool(re.search(r'\d', raw_desc))
+
+            need_check = False
+            if folio == "":
+                if idx < len(active_bands):
+                    y1, y2 = active_bands[idx]
+                    rh = max(8, y2 - y1)
+                    iy1, iy2 = int(y1 + rh * 0.15), int(y2 - rh * 0.15)
+                    if fx2 > fx1 + 4 and iy2 > iy1 + 2:
+                        dens = float(pen[iy1:iy2, fx1:fx2].mean())
+                        if dens >= 0.025:
+                            need_check = True
+            elif has_border_digits and re.search(r'\b' + re.escape(folio) + r'\b', raw_desc):
+                # High-likelihood cross-border leak (e.g. '87' inside 'مونگ پھلی - 87' grabbed as Folio)
+                need_check = True
+
+            if not need_check:
+                continue
+
+            sp = extract_folio_crop_for_row(
+                canonical, rulings, header_bounds, col_bounds, idx, len(table_rows), UPLOADS_DIR, active_bands=active_bands
+            )
+            if sp:
+                temp_strips.append(sp)
+                batch_pairs.append((sp, folio_prompt))
+                batch_idxs.append(idx)
+
+        if not batch_pairs:
+            return summary
+
+        model, processor = get_vlm()
+        outs = _batched_vlm_generate(
+            model, processor, batch_pairs, disable_adapter=True, batch_size=8, max_new_tokens=10, max_pixels=120000
+        )
+        summary["checked_rows"] = list(batch_idxs)
+        for idx, raw_fol in zip(batch_idxs, outs):
+            cleaned, _ = _sanitize_folio_value(raw_fol)
+            old_fol = str(table_rows[idx][2] or "").strip()
+            if cleaned and cleaned != old_fol:
+                table_rows[idx][2] = cleaned
+                summary["updated_rows"][str(idx)] = {"from": old_fol, "to": cleaned, "raw": raw_fol}
+    finally:
+        for sp in temp_strips:
+            try:
+                if os.path.exists(sp):
+                    os.remove(sp)
+            except OSError:
+                pass
+    return summary
+
+
+def _build_reflexion_hint(table_rows: list, validation: dict) -> str:
+    """Summarizes FSM math discrepancies concisely for a single targeted Reflexion re-read."""
+    hints = []
+    audit_sum = str(validation.get("audit_summary") or "").strip()
+    if audit_sum:
+        hints.append(f"Summary: {audit_sum}")
+    for idx in (validation.get("flagged_rows") or [])[:4]:
+        if idx < len(validation.get("row_results", [])) and idx < len(table_rows):
+            rr = validation["row_results"][idx]
+            msg = rr.get("warning_message") or rr.get("status")
+            hints.append(f"- Row {idx + 1} ({table_rows[idx][1] or 'blank'} | {table_rows[idx][3]}): {msg}")
+    return "\n".join(hints)
+
+
 def run_vlm_on_image(image_path: str, validate_and_reread: bool = False):
     """
-    Deskewed Full/Half-Page VLM Pipeline:
+    Deskewed Full/Half-Page VLM Pipeline with Pre-ViT Spatial Filtering, Targeted Folio Zoom & FSM Reflexion:
     1. Auto-deskews tilted photos via Hough ruling estimation.
-    2. Normal pages (<=18 rows): single high-res full-page JSON pass.
-    3. Tall panoramic pages (>18 rows / >1800px / >=1.75 aspect): overlapping 2-strip
-       half-page split with header stitched onto Part 2.
+    2. Masks multi-line right-margin scratchpad calculations on 4-column Roznamcha pages before ViT.
+    3. Normal pages: high-res 2.6 MP full-page JSON (+ optional <think> CoT) pass.
+    4. Tall panoramic pages (>18 rows / >=1.75 aspect): overlapping 2-strip half-page split at 1.6 MP/half.
+    5. Runs targeted red-walled Folio strip verification + 1-pass FSM Reflexion + Beam Back-Solver.
     """
-    deskew_info = deskew_ledger_image(image_path, UPLOADS_DIR)
+    mask_info = mask_margin_scratchpad(image_path, UPLOADS_DIR)
+    masked_path = mask_info["masked_path"]
+    deskew_info = deskew_ledger_image(masked_path, UPLOADS_DIR)
     work_path = deskew_info["deskewed_path"]
     split_info = split_tall_ledger_image(work_path, UPLOADS_DIR)
-    temp_paths = list(deskew_info.get("temp_paths", [])) + list(split_info.get("temp_paths", []))
+    temp_paths = (
+        list(mask_info.get("temp_paths", []))
+        + list(deskew_info.get("temp_paths", []))
+        + list(split_info.get("temp_paths", []))
+    )
     try:
         if split_info.get("is_split"):
             p1_path, p2_path = split_info["part_paths"]
-            p1_json = _run_single_page_vlm(p1_path, max_pixels=1003520)
+            p1_json = _run_single_page_vlm(p1_path, max_pixels=1605632)
             p1_entries = p1_json.get("entries", [])
 
             last_date = ""
@@ -710,7 +962,7 @@ def run_vlm_on_image(image_path: str, validate_and_reread: bool = False):
                     last_date = d
                     break
 
-            p2_json = _run_single_page_vlm(p2_path, context_date=last_date, max_pixels=1003520)
+            p2_json = _run_single_page_vlm(p2_path, context_date=last_date, max_pixels=1605632)
             p2_entries = p2_json.get("entries", [])
             merged_entries = _merge_split_entries(p1_entries, p2_entries)
 
@@ -718,6 +970,7 @@ def run_vlm_on_image(image_path: str, validate_and_reread: bool = False):
                 "pipeline_mode": "deskewed_half_page_split",
                 "adapter_used": p1_json.get("adapter_used", "combined_adapter"),
                 "deskew_angle": deskew_info.get("angle_deg", 0.0),
+                "masked_margin_regions": len(mask_info.get("masked_regions", [])),
                 "auto_split": True,
                 "split_y": split_info.get("split_y"),
                 "part1_count": len(p1_entries),
@@ -725,14 +978,61 @@ def run_vlm_on_image(image_path: str, validate_and_reread: bool = False):
                 "entries": merged_entries,
             }
         else:
-            parsed_json = _run_single_page_vlm(work_path)
+            parsed_json = _run_single_page_vlm(work_path, max_pixels=1605632)
             parsed_json["pipeline_mode"] = "deskewed_full_page"
             parsed_json["deskew_angle"] = deskew_info.get("angle_deg", 0.0)
+            parsed_json["masked_margin_regions"] = len(mask_info.get("masked_regions", []))
             parsed_json["auto_split"] = False
 
         table_rows = _resolve_and_format_rows(parsed_json.get("entries", []))
+        folio_source_path = masked_path if mask_info.get("col_bounds", {}).get("is_4col_roznamcha") else work_path
         if validate_and_reread:
+            folio_audit = _reread_suspicious_folios(folio_source_path, parsed_json.get("entries", []), table_rows)
+            if folio_audit.get("checked_rows"):
+                parsed_json["folio_strip_audit"] = folio_audit
+
             validation = validate_ledger_table(STANDARD_COLUMNS, table_rows)
+
+            # Pillar 1b: 1-pass FSM Reflexion on flagged OR severely incomplete single-page extractions
+            n_active_bands = len(compute_active_row_bands(
+                load_canonical_rgb(work_path),
+                split_info.get("rulings") or [],
+                split_info.get("header_bounds"),
+            ))
+            coverage_incomplete = (
+                not split_info.get("is_split")
+                and n_active_bands >= 12
+                and len(table_rows) <= int(n_active_bands * 0.45)
+            )
+            if not split_info.get("is_split") and table_rows and (not validation.get("is_valid") or coverage_incomplete):
+                hint = _build_reflexion_hint(table_rows, validation)
+                if coverage_incomplete:
+                    hint = (
+                        f"Only {len(table_rows)} rows were extracted, but ~{n_active_bands} inked rows are ruled down the page. "
+                        "Extract ALL rows down to the final balance row!\n" + hint
+                    ).strip()
+                if hint:
+                    ref_json = _run_single_page_vlm(work_path, max_pixels=1605632, reflexion_hint=hint)
+                    ref_rows = _resolve_and_format_rows(ref_json.get("entries", []))
+                    if ref_rows:
+                        _reread_suspicious_folios(folio_source_path, ref_json.get("entries", []), ref_rows)
+                        ref_val = validate_ledger_table(STANDARD_COLUMNS, ref_rows)
+                        take_ref = (
+                            (_validation_penalty_tuple(ref_val) < _validation_penalty_tuple(validation))
+                            or (coverage_incomplete and len(ref_rows) > len(table_rows) + 2 and (ref_val.get("is_valid") or validation.get("is_valid")))
+                        )
+                        if take_ref:
+                            parsed_json["pass1_entries"] = parsed_json.get("entries", [])
+                            parsed_json["entries"] = ref_json.get("entries", [])
+                            if ref_json.get("thinking_trace"):
+                                parsed_json["thinking_trace"] = ref_json["thinking_trace"]
+                            parsed_json["reflexion_applied"] = True
+                            table_rows = ref_rows
+                            validation = ref_val
+                        else:
+                            parsed_json["reflexion_attempted"] = True
+                            parsed_json["reflexion_applied"] = False
+
             validation = _reread_flagged_rows_with_beams(work_path, STANDARD_COLUMNS, table_rows, validation)
             return STANDARD_COLUMNS, table_rows, parsed_json, validation
         return STANDARD_COLUMNS, table_rows, parsed_json
