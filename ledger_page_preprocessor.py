@@ -17,7 +17,7 @@ import uuid
 from typing import Dict, Any, List, Optional, Tuple
 import cv2
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 
 def load_canonical_rgb(image_path: str) -> Image.Image:
@@ -154,13 +154,12 @@ def detect_horizontal_rulings(img_np: np.ndarray) -> Tuple[List[int], Optional[T
     paper_rg = float(np.median(rg_diff))
     paper_rb = float(np.median(rb_diff))
     red_mask = (
-        (((rg_diff > 8.0) & (rb_diff > 8.0)) | (((rg_diff - paper_rg) > 7.0) & ((rb_diff - paper_rb) > 7.0)))
-        & (r > 70)
+        ((rg_diff - paper_rg) > 8.0) & ((rb_diff - paper_rb) > 8.0) & (r > 70)
     ).astype(np.uint8) * 255
     rh_kern = cv2.getStructuringElement(cv2.MORPH_RECT, (max(20, work_w // 8), 1))
     rh_morph = cv2.morphologyEx(red_mask, cv2.MORPH_OPEN, rh_kern)
     row_proj = (rh_morph > 0).sum(axis=1)
-    red_ys = [int(y) for y in np.where(row_proj > work_w * 0.25)[0] if y < max_hdr_work_y]
+    red_ys = [int(y) for y in np.where(row_proj > work_w * 0.28)[0] if y < max_hdr_work_y]
 
     header_bounds: Optional[Tuple[int, int]] = None
     if len(red_ys) >= 2 and (red_ys[-1] - red_ys[0]) >= max(22, int(work_w * 0.06)):
@@ -220,12 +219,16 @@ def detect_vertical_columns(img_np: np.ndarray) -> Dict[str, Any]:
     gray_xs = [int(x) for x in np.where(g_proj > h * 0.28)[0] if int(w * 0.12) < x < int(w * 0.94)]
     centers = cluster_xs(gray_xs)
 
-    # 2. Supplement with strict red-line projection (catches faint red lines missed by grayscale)
-    r, g, b = img_np[:, :, 0].astype(int), img_np[:, :, 1].astype(int), img_np[:, :, 2].astype(int)
-    red_score = ((r - g > 14) & (r - b > 14) & (r > 80)).astype(np.uint8) * 255
+    # 2. Supplement with WB-compensated red-line projection (catches cool-lit faint red lines like 4.png)
+    r, g, b = img_np[:, :, 0].astype(float), img_np[:, :, 1].astype(float), img_np[:, :, 2].astype(float)
+    rg_diff = r - g
+    rb_diff = r - b
+    paper_rg = float(np.median(rg_diff))
+    paper_rb = float(np.median(rb_diff))
+    red_score = (((rg_diff - paper_rg) > 10.0) & ((rb_diff - paper_rb) > 10.0) & (r > 70)).astype(np.uint8) * 255
     v_red = cv2.morphologyEx(red_score, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(30, h // 12))))
     col_proj = (v_red > 0).sum(axis=0)
-    red_xs = [int(x) for x in np.where(col_proj > h * 0.20)[0] if int(w * 0.12) < x < int(w * 0.94)]
+    red_xs = [int(x) for x in np.where(col_proj > h * 0.18)[0] if int(w * 0.12) < x < int(w * 0.94)]
     for rx in cluster_xs(red_xs):
         if all(abs(rx - c) > 16 for c in centers):
             centers.append(rx)
@@ -381,17 +384,135 @@ def extract_amount_crop_for_row(
     return out_path
 
 
+def _load_urdu_header_font(font_px: int) -> Any:
+    """Loads an Urdu/Arabic TrueType font with HarfBuzz/RAQM shaping when available."""
+    font_candidates = (
+        "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoNastaliqUrdu-Bold.ttf",
+    )
+    layout_engine = getattr(getattr(ImageFont, "Layout", None), "RAQM", None)
+    for fp in font_candidates:
+        if os.path.exists(fp):
+            try:
+                if layout_engine is not None:
+                    return ImageFont.truetype(fp, size=font_px, layout_engine=layout_engine)
+                return ImageFont.truetype(fp, size=font_px)
+            except Exception:
+                continue
+    return ImageFont.load_default()
+
+
+def stitch_synthetic_header_if_missing(
+    image_path: str,
+    temp_dir: str,
+) -> Dict[str, Any]:
+    """
+    Prepends a pixel-aligned synthetic 4-column Urdu Roznamcha header
+    ('رقم روپیہ' | 'صفحہ' | 'تفصیل آمدن' | 'تاریخ') above headerless/cropped
+    mid-page photos so the VLM stays anchored to Column 1..4 boundaries
+    without skipping Row 1 ('کیش') or shifting descriptions upward.
+    """
+    canonical = load_canonical_rgb(image_path)
+    w, h = canonical.size
+    img_np = np.array(canonical)
+    rulings, header_bounds = detect_horizontal_rulings(img_np)
+    col_bounds = detect_vertical_columns(img_np)
+
+    if header_bounds is not None or not col_bounds.get("is_4col_roznamcha"):
+        return {
+            "stitched_path": image_path,
+            "was_stitched": False,
+            "header_height": 0,
+            "col_bounds": col_bounds,
+            "rulings": rulings,
+            "header_bounds": header_bounds,
+            "temp_paths": [],
+        }
+
+    x_amt = int(col_bounds["amount_right"])
+    x_fol = int(col_bounds["folio_right"])
+    x_desc = int(col_bounds["desc_right"])
+
+    top_slice = img_np[:min(h, 80), :, :]
+    paper_rgb = tuple(int(np.median(top_slice[:, :, c])) for c in range(3))
+    red_rgb = (196, 84, 84)
+    ink_rgb = (36, 38, 42)
+
+    hdr_h = max(76, int(round(w * 0.11)))
+    bar = Image.new("RGB", (w, hdr_h), paper_rgb)
+    draw = ImageDraw.Draw(bar)
+
+    line_w = max(2, int(round(w * 0.0025)))
+    dbl_gap = max(4, int(round(w * 0.006)))
+    y_top = max(4, int(round(hdr_h * 0.10)))
+    y_bot = min(hdr_h - dbl_gap - line_w - 2, int(round(hdr_h * 0.88)))
+
+    for base_y in (y_top, y_bot):
+        draw.line([(0, base_y), (w, base_y)], fill=red_rgb, width=line_w)
+        draw.line([(0, base_y + dbl_gap), (w, base_y + dbl_gap)], fill=red_rgb, width=line_w)
+
+    for vx in (x_amt, x_fol, x_desc):
+        vx_l = max(1, vx - dbl_gap // 2)
+        vx_r = min(w - 2, vx + dbl_gap // 2)
+        draw.line([(vx_l, y_top), (vx_l, hdr_h)], fill=red_rgb, width=line_w)
+        draw.line([(vx_r, y_top), (vx_r, hdr_h)], fill=red_rgb, width=line_w)
+
+    cy = int(round((y_top + dbl_gap + y_bot) * 0.5))
+    font_lg = _load_urdu_header_font(max(18, int(round(hdr_h * 0.34))))
+    font_sm = _load_urdu_header_font(max(14, int(round(hdr_h * 0.25))))
+    col_specs = [
+        (0, x_amt, "رقم روپیہ", font_lg),
+        (x_amt, x_fol, "صفحہ", font_sm),
+        (x_fol, x_desc, "تفصیل آمدن", font_lg),
+        (x_desc, w, "تاریخ", font_lg),
+    ]
+    for cx1, cx2, label, fnt in col_specs:
+        if cx2 <= cx1 + 12:
+            continue
+        cx = int(round((cx1 + cx2) * 0.5))
+        try:
+            draw.text((cx, cy), label, fill=ink_rgb, font=fnt, anchor="mm")
+        except Exception:
+            draw.text((max(cx1 + 4, cx - 24), max(4, cy - 10)), label, fill=ink_rgb, font=fnt)
+
+    stitched = Image.new("RGB", (w, hdr_h + h), paper_rgb)
+    stitched.paste(bar, (0, 0))
+    stitched.paste(canonical, (0, hdr_h))
+
+    out_path = os.path.join(temp_dir, f"stitched_hdr_{uuid.uuid4().hex[:8]}.png")
+    stitched.save(out_path, format="PNG")
+
+    stitched_np = np.array(stitched)
+    new_rulings, new_header_bounds = detect_horizontal_rulings(stitched_np)
+    new_col_bounds = detect_vertical_columns(stitched_np)
+    return {
+        "stitched_path": out_path,
+        "was_stitched": True,
+        "header_height": hdr_h,
+        "col_bounds": new_col_bounds,
+        "rulings": new_rulings,
+        "header_bounds": new_header_bounds,
+        "temp_paths": [out_path],
+    }
+
+
 def compute_active_row_bands(
     canonical_img: Image.Image,
     rulings: List[int],
     header_bounds: Optional[Tuple[int, int]],
+    col_bounds: Optional[Dict[str, Any]] = None,
 ) -> List[Tuple[int, int]]:
     """
-    Computes ruling-aligned (y1, y2) row bands containing ink in the leftmost 42%
-    (Amount / Folio columns), skipping empty ruled notebook lines at top/bottom.
+    Computes ruling-aligned (y1, y2) row bands containing real pen ink strictly
+    inside the leftmost Rupee ('رقم روپیہ') zone after suppressing horizontal
+    notebook rulings, skipping empty ruled bands and centered top date headers.
     """
     w, h = canonical_img.size
     img_np = np.array(canonical_img)
+    if col_bounds is None:
+        col_bounds = detect_vertical_columns(img_np)
+
     body_top = (header_bounds[1] - int(h * 0.005)) if header_bounds else 0
     body_rulings = [y for y in rulings if y >= body_top]
     if header_bounds and (not body_rulings or body_rulings[0] - header_bounds[1] > int(w * 0.025)):
@@ -404,17 +525,28 @@ def compute_active_row_bands(
 
     gray = cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY)
     bg = cv2.medianBlur(gray, 31)
-    ink = cv2.subtract(bg, gray) > 36
+    raw_ink = (cv2.subtract(bg, gray) > 40).astype(np.uint8) * 255
+    h_rules = cv2.morphologyEx(
+        raw_ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(24, w // 12), 1))
+    )
+    ink = (raw_ink > 0) & (cv2.dilate(h_rules, np.ones((3, 1), np.uint8), iterations=1) == 0)
+
+    amt_x1 = max(2, int(round(w * 0.07)))
+    if col_bounds and col_bounds.get("is_4col_roznamcha"):
+        # Exclude rightmost پیسہ divider (~7.5% inside amount_right) so vertical line tilt never fakes row ink
+        amt_x2 = min(w - 2, max(amt_x1 + 12, int(round(col_bounds["amount_right"] - w * 0.075))))
+    else:
+        amt_x2 = min(w - 2, max(amt_x1 + 12, int(round(w * 0.36))))
+
     active_bands: List[Tuple[int, int]] = []
-    amt_x2 = int(w * 0.42)
     for i in range(len(body_rulings) - 1):
         ry1, ry2 = body_rulings[i], body_rulings[i + 1]
         rh = ry2 - ry1
         if rh < int(w * 0.018):
             continue
-        iy1 = min(h - 2, int(round(ry1 + rh * 0.16)))
-        iy2 = max(iy1 + 2, int(round(ry2 - rh * 0.14)))
-        if float(ink[iy1:iy2, int(w * 0.04):amt_x2].mean()) > 0.014:
+        iy1 = min(h - 2, int(round(ry1 + rh * 0.20)))
+        iy2 = max(iy1 + 2, int(round(ry2 - rh * 0.16)))
+        if iy2 > iy1 and amt_x2 > amt_x1 and float(ink[iy1:iy2, amt_x1:amt_x2].mean()) > 0.006:
             active_bands.append((ry1, ry2))
     return active_bands
 
@@ -426,8 +558,21 @@ def _resolve_row_band_y(
     row_idx: int,
     total_rows: int,
     active_bands: List[Tuple[int, int]],
-) -> Tuple[int, int]:
+    strict_align: bool = False,
+) -> Optional[Tuple[int, int]]:
     """Maps a logical table row index to (y1, y2) pixel coordinates."""
+    if total_rows > 0 and len(active_bands) == total_rows and 0 <= row_idx < total_rows:
+        return active_bands[row_idx]
+    if strict_align:
+        # When counts differ slightly, trust only top/bottom endpoints; skip shifted middle rows
+        if len(active_bands) >= 4 and total_rows >= 4 and abs(len(active_bands) - total_rows) <= 2:
+            if row_idx == 0:
+                return active_bands[0]
+            if row_idx >= total_rows - 2:
+                anchored = len(active_bands) - (total_rows - row_idx)
+                if 0 <= anchored < len(active_bands):
+                    return active_bands[anchored]
+        return None
     if len(active_bands) > 0 and row_idx < len(active_bands) and abs(len(active_bands) - total_rows) <= max(4, total_rows // 3):
         return active_bands[row_idx]
     if len(active_bands) >= 2:
@@ -448,16 +593,24 @@ def extract_full_row_crop_for_row(
     total_rows: int,
     temp_dir: str,
     active_bands: Optional[List[Tuple[int, int]]] = None,
+    col_bounds: Optional[Dict[str, Any]] = None,
+    strict_align: bool = False,
 ) -> Optional[str]:
     """
     Extracts a high-resolution FULL-WIDTH horizontal row strip (0..W) for a flagged
-    row index using ink-active ruling bands with proportional fallback.
+    row index using Rupee-zone ink-active ruling bands (returning None when
+    strict_align=True and middle indices are ambiguous).
     """
     w, h = canonical_img.size
     if active_bands is None:
-        active_bands = compute_active_row_bands(canonical_img, rulings, header_bounds)
+        active_bands = compute_active_row_bands(canonical_img, rulings, header_bounds, col_bounds=col_bounds)
 
-    y1, y2 = _resolve_row_band_y(w, h, header_bounds, row_idx, total_rows, active_bands)
+    band = _resolve_row_band_y(
+        w, h, header_bounds, row_idx, total_rows, active_bands, strict_align=strict_align
+    )
+    if band is None:
+        return None
+    y1, y2 = band
     row_h = max(12, y2 - y1)
     pad_y = max(6, int(round(row_h * 0.12)))
     crop_y1 = max(0, y1 - pad_y)
@@ -596,7 +749,7 @@ def mask_margin_scratchpad(
         ink = int((band > 0).sum())
         avg_thick = ink / max(1.0, float(cw))
         is_notebook_rule = (cw >= mw * 0.78) and (lh <= max(7, int(med_row_h * 0.18))) and (avg_thick <= 3.6)
-        is_local_underline = (mw * 0.24 <= cw <= mw * 0.90) and (lh <= max(5, int(med_row_h * 0.12))) and not is_notebook_rule
+        is_local_underline = (mw * 0.24 <= cw <= mw * 0.92) and (lh <= max(7, int(med_row_h * 0.18))) and not is_notebook_rule
         if is_notebook_rule:
             continue
         pen_lines.append({
@@ -631,6 +784,19 @@ def mask_margin_scratchpad(
     # Compute local paper median color inside the margin for clean neutral fill
     out_np = img_np.copy()
     masked_regions: List[Tuple[int, int, int, int]] = []
+
+    def _mask_y_span(y_top_val: int, y_bot_val: int) -> None:
+        my1 = max(body_y, y_top_val - 6)
+        my2 = min(h - 2, y_bot_val + 6)
+        mx1 = max(desc_right + 6, dx1 - 2)
+        mx2 = min(w - 2, dx2 + 2)
+        patch = out_np[my1:my2, mx1:mx2]
+        if patch.size == 0:
+            return
+        paper_rgb = np.percentile(patch.reshape(-1, 3), 80, axis=0).astype(np.uint8)
+        out_np[my1:my2, mx1:mx2] = paper_rgb
+        masked_regions.append((mx1, my1, mx2, my2))
+
     for cl in clusters:
         if len(cl) < 3:
             continue
@@ -650,14 +816,44 @@ def mask_margin_scratchpad(
         is_dense_stack = (span_h >= 1.40 * med_row_h) and (avg_pitch <= 0.78 * med_row_h)
         is_underlined_stack = has_underline and (len(cl) >= 3) and (med_cw >= mw * 0.32)
         if is_dense_stack or is_underlined_stack:
-            my1 = max(body_y, y_top - 6)
-            my2 = min(h - 2, y_bot + 6)
-            mx1 = max(desc_right + 6, dx1 - 2)
-            mx2 = min(w - 2, dx2 + 2)
-            patch = out_np[my1:my2, mx1:mx2]
-            paper_rgb = np.percentile(patch.reshape(-1, 3), 80, axis=0).astype(np.uint8)
-            out_np[my1:my2, mx1:mx2] = paper_rgb
-            masked_regions.append((mx1, my1, mx2, my2))
+            _mask_y_span(y_top, y_bot)
+
+    # Underline-anchored rule for 1-per-ruling scratchpads (e.g. 100000 / 22000 / 4900 / ____ / 126900)
+    for idx_u, u in enumerate(pen_lines):
+        if not u["is_underline"]:
+            continue
+        above_contig: List[Dict[str, Any]] = []
+        ref_y1 = u["y1"]
+        for cand in reversed(pen_lines[:idx_u]):
+            if cand["is_underline"]:
+                break
+            gap_up = ref_y1 - cand["y2"]
+            if gap_up > 1.45 * med_row_h:
+                break
+            if cand["cw"] < mw * 0.28:
+                continue
+            if cand["x2"] <= u["x1"] or cand["x1"] >= u["x2"]:
+                continue
+            above_contig.append(cand)
+            ref_y1 = cand["y1"]
+        below_tot: Optional[Dict[str, Any]] = None
+        for cand in pen_lines[idx_u + 1:]:
+            if cand["is_underline"]:
+                continue
+            gap_dn = cand["y1"] - u["y2"]
+            if gap_dn > 1.35 * med_row_h:
+                break
+            if cand["cw"] >= mw * 0.32 and cand["x2"] > u["x1"] and cand["x1"] < u["x2"]:
+                below_tot = cand
+                break
+        if len(above_contig) >= 2 and below_tot is not None:
+            stack_cws = [p["cw"] for p in above_contig] + [below_tot["cw"]]
+            if float(np.median(stack_cws)) >= mw * 0.32:
+                span_top = above_contig[-1]["y1"]
+                span_bot = below_tot["y2"]
+                already_covered = any(my1 <= span_top + 10 and my2 >= span_bot - 10 for _, my1, _, my2 in masked_regions)
+                if not already_covered:
+                    _mask_y_span(span_top, span_bot)
 
     if not masked_regions:
         return {

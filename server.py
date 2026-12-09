@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from flask import Flask, request, jsonify, send_from_directory
 from werkzeug.utils import secure_filename
 from PIL import Image
+import numpy as np
 
 import torch
 from transformers import (
@@ -36,6 +37,7 @@ from math_engine import validate_ledger_table, clean_numeric_string, solve_block
 from ledger_page_preprocessor import (
     deskew_ledger_image,
     mask_margin_scratchpad,
+    stitch_synthetic_header_if_missing,
     split_tall_ledger_image,
     extract_full_row_crop_for_row,
     extract_folio_crop_for_row,
@@ -827,7 +829,7 @@ def _reread_suspicious_folios(image_path: str, raw_entries: list, table_rows: li
         return summary
 
     rulings, header_bounds = detect_horizontal_rulings(img_np)
-    active_bands = compute_active_row_bands(canonical, rulings, header_bounds)
+    active_bands = compute_active_row_bands(canonical, rulings, header_bounds, col_bounds=col_bounds)
     # Require near-1:1 ruling alignment; never blindly interpolate Folio crops across misaligned pages
     if not active_bands or abs(len(active_bands) - len(table_rows)) > 3:
         return summary
@@ -847,7 +849,8 @@ def _reread_suspicious_folios(image_path: str, raw_entries: list, table_rows: li
     batch_idxs = []
     folio_prompt = (
         "This cropped ledger cell shows ONLY the narrow 'صفحہ' (Folio) column between two vertical red borders. "
-        "Ignore horizontal blue lines or a diagonal slash '/'. "
+        "Ignore horizontal blue lines. A single digit or number (like 1, 20, 40, 81, 200) written above or across "
+        "a diagonal slash '/' is a page number — NEVER output 'Nil' unless the 3 English letters N-i-l are explicitly written. "
         "If no handwritten number or 'Nil' is inside the red borders, output EMPTY. "
         "Otherwise output ONLY the single page number (1 to 3 digits) or 'Nil'."
     )
@@ -877,6 +880,18 @@ def _reread_suspicious_folios(image_path: str, raw_entries: list, table_rows: li
                         dens = float(pen[iy1:iy2, fx1:fx2].mean())
                         if dens >= 0.025:
                             need_check = True
+            elif folio.lower() == "nil" and idx < len(active_bands):
+                # Width gate: English "Nil" spans wide across the cell; slashed single digit (e.g. "1/", "20/") is narrow
+                y1, y2 = active_bands[idx]
+                rh = max(8, y2 - y1)
+                iy1, iy2 = int(y1 + rh * 0.16), int(y2 - rh * 0.14)
+                if fx2 > fx1 + 8 and iy2 > iy1 + 2:
+                    col_counts = pen[iy1:iy2, fx1:fx2].sum(axis=0)
+                    active_cols = np.where(col_counts >= max(1, int((iy2 - iy1) * 0.08)))[0]
+                    if len(active_cols) > 0:
+                        ink_span_w = int(active_cols[-1] - active_cols[0] + 1)
+                        if (ink_span_w / float(max(1, fx2 - fx1))) < 0.45:
+                            need_check = True
             elif has_border_digits and re.search(r'\b' + re.escape(folio) + r'\b', raw_desc):
                 # High-likelihood cross-border leak (e.g. '87' inside 'مونگ پھلی - 87' grabbed as Folio)
                 need_check = True
@@ -903,6 +918,8 @@ def _reread_suspicious_folios(image_path: str, raw_entries: list, table_rows: li
         for idx, raw_fol in zip(batch_idxs, outs):
             cleaned, _ = _sanitize_folio_value(raw_fol)
             old_fol = str(table_rows[idx][2] or "").strip()
+            if old_fol.lower() == "nil" and not cleaned.isdigit():
+                continue
             if cleaned and cleaned != old_fol:
                 table_rows[idx][2] = cleaned
                 summary["updated_rows"][str(idx)] = {"from": old_fol, "to": cleaned, "raw": raw_fol}
@@ -930,22 +947,104 @@ def _build_reflexion_hint(table_rows: list, validation: dict) -> str:
     return "\n".join(hints)
 
 
+def _apply_faint_ditto_rescue(image_path: str, table_rows: list, validation: dict) -> dict:
+    """
+    On rows flagged FOLIO_WITHOUT_DESC, measures pen-ink density inside the
+    4-column Description cell. If sparse diagonal strokes (faint '//' ditto) are
+    present above a valid prior row name, attaches a 1-click suggested_correction
+    instead of blaming cropping alone.
+    """
+    row_results = validation.get("row_results") or []
+    if not row_results or not table_rows or not os.path.exists(image_path):
+        return validation
+
+    target_idxs = [
+        i for i, rr in enumerate(row_results)
+        if rr.get("status") == "FOLIO_WITHOUT_DESC" and i > 0 and i < len(table_rows)
+    ]
+    if not target_idxs:
+        return validation
+
+    import cv2
+    import numpy as np
+    canonical = load_canonical_rgb(image_path)
+    img_np = np.array(canonical)
+    col_bounds = detect_vertical_columns(img_np)
+    if not col_bounds.get("is_4col_roznamcha"):
+        return validation
+
+    rulings, header_bounds = detect_horizontal_rulings(img_np)
+    active_bands = compute_active_row_bands(canonical, rulings, header_bounds, col_bounds=col_bounds)
+    if not active_bands or abs(len(active_bands) - len(table_rows)) > 1:
+        return validation
+
+    w, h = canonical.size
+    dx1 = min(w - 4, int(col_bounds["folio_right"]) + 10)
+    dx2 = min(w - 2, int(col_bounds["desc_right"]) - 10)
+    if dx2 <= dx1 + 20:
+        return validation
+
+    gray = cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY)
+    bg = cv2.medianBlur(gray, 31)
+    raw_ink = (cv2.subtract(bg, gray) > 42).astype(np.uint8) * 255
+    h_rules = cv2.morphologyEx(
+        raw_ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(24, w // 12), 1))
+    )
+    pen = (raw_ink > 0) & (cv2.dilate(h_rules, np.ones((3, 1), np.uint8), iterations=1) == 0)
+
+    resolved_names = {}
+    for i, row in enumerate(table_rows):
+        d = str(row[1] or "").strip() if len(row) > 1 else ""
+        if d and d not in ("—", "-"):
+            resolved_names[i] = d
+
+    for idx in target_idxs:
+        if idx >= len(active_bands):
+            continue
+        prev_desc = resolved_names.get(idx - 1, "")
+        if not prev_desc:
+            continue
+        y1, y2 = active_bands[idx]
+        rh = max(8, y2 - y1)
+        iy1 = min(h - 2, int(round(y1 + rh * 0.20)))
+        iy2 = max(iy1 + 2, int(round(y2 - rh * 0.16)))
+        if iy2 <= iy1:
+            continue
+        dens = float(pen[iy1:iy2, dx1:dx2].mean())
+        if 0.003 <= dens <= 0.045:
+            lr = row_results[idx]
+            lr["faint_ditto_detected"] = True
+            lr["suggested_correction"] = {
+                "row_idx": idx,
+                "column_idx": 1,
+                "suggested_value": prev_desc,
+            }
+            lr["warning_message"] = (
+                f"{lr.get('warning_message', '')} [Likely faint ditto // -> {prev_desc}]"
+            ).strip()
+            resolved_names[idx] = prev_desc
+    return validation
+
+
 def run_vlm_on_image(image_path: str, validate_and_reread: bool = False):
     """
-    Deskewed Full/Half-Page VLM Pipeline with Pre-ViT Spatial Filtering, Targeted Folio Zoom & FSM Reflexion:
-    1. Auto-deskews tilted photos via Hough ruling estimation.
-    2. Masks multi-line right-margin scratchpad calculations on 4-column Roznamcha pages before ViT.
-    3. Normal pages: high-res 2.6 MP full-page JSON (+ optional <think> CoT) pass.
-    4. Tall panoramic pages (>18 rows / >=1.75 aspect): overlapping 2-strip half-page split at 1.6 MP/half.
-    5. Runs targeted red-walled Folio strip verification + 1-pass FSM Reflexion + Beam Back-Solver.
+    Deskewed Full/Half-Page VLM Pipeline with Pre-ViT Spatial Filtering,
+    Synthetic Header Stitching, Targeted Folio Zoom & FSM Reflexion:
+    1. Masks multi-line right-margin scratchpad calculations on 4-column Roznamcha pages.
+    2. Stitches a pixel-aligned Urdu header bar onto cropped/headerless 4-column pages.
+    3. Auto-deskews tilted photos via Hough ruling estimation.
+    4. Runs full-page or overlapping 2-strip half-page inference + Folio zoom + FSM Reflexion.
     """
     mask_info = mask_margin_scratchpad(image_path, UPLOADS_DIR)
     masked_path = mask_info["masked_path"]
-    deskew_info = deskew_ledger_image(masked_path, UPLOADS_DIR)
+    stitch_info = stitch_synthetic_header_if_missing(masked_path, UPLOADS_DIR)
+    stitched_path = stitch_info["stitched_path"]
+    deskew_info = deskew_ledger_image(stitched_path, UPLOADS_DIR)
     work_path = deskew_info["deskewed_path"]
     split_info = split_tall_ledger_image(work_path, UPLOADS_DIR)
     temp_paths = (
         list(mask_info.get("temp_paths", []))
+        + list(stitch_info.get("temp_paths", []))
         + list(deskew_info.get("temp_paths", []))
         + list(split_info.get("temp_paths", []))
     )
@@ -971,6 +1070,7 @@ def run_vlm_on_image(image_path: str, validate_and_reread: bool = False):
                 "adapter_used": p1_json.get("adapter_used", "combined_adapter"),
                 "deskew_angle": deskew_info.get("angle_deg", 0.0),
                 "masked_margin_regions": len(mask_info.get("masked_regions", [])),
+                "synthetic_header_stitched": bool(stitch_info.get("was_stitched", False)),
                 "auto_split": True,
                 "split_y": split_info.get("split_y"),
                 "part1_count": len(p1_entries),
@@ -982,10 +1082,11 @@ def run_vlm_on_image(image_path: str, validate_and_reread: bool = False):
             parsed_json["pipeline_mode"] = "deskewed_full_page"
             parsed_json["deskew_angle"] = deskew_info.get("angle_deg", 0.0)
             parsed_json["masked_margin_regions"] = len(mask_info.get("masked_regions", []))
+            parsed_json["synthetic_header_stitched"] = bool(stitch_info.get("was_stitched", False))
             parsed_json["auto_split"] = False
 
         table_rows = _resolve_and_format_rows(parsed_json.get("entries", []))
-        folio_source_path = masked_path if mask_info.get("col_bounds", {}).get("is_4col_roznamcha") else work_path
+        folio_source_path = stitched_path if stitch_info.get("col_bounds", {}).get("is_4col_roznamcha") else work_path
         if validate_and_reread:
             folio_audit = _reread_suspicious_folios(folio_source_path, parsed_json.get("entries", []), table_rows)
             if folio_audit.get("checked_rows"):
@@ -994,10 +1095,12 @@ def run_vlm_on_image(image_path: str, validate_and_reread: bool = False):
             validation = validate_ledger_table(STANDARD_COLUMNS, table_rows)
 
             # Pillar 1b: 1-pass FSM Reflexion on flagged OR severely incomplete single-page extractions
+            work_canon = load_canonical_rgb(work_path)
             n_active_bands = len(compute_active_row_bands(
-                load_canonical_rgb(work_path),
+                work_canon,
                 split_info.get("rulings") or [],
                 split_info.get("header_bounds"),
+                col_bounds=detect_vertical_columns(np.array(work_canon)),
             ))
             coverage_incomplete = (
                 not split_info.get("is_split")
@@ -1034,6 +1137,7 @@ def run_vlm_on_image(image_path: str, validate_and_reread: bool = False):
                             parsed_json["reflexion_applied"] = False
 
             validation = _reread_flagged_rows_with_beams(work_path, STANDARD_COLUMNS, table_rows, validation)
+            validation = _apply_faint_ditto_rescue(work_path, table_rows, validation)
             return STANDARD_COLUMNS, table_rows, parsed_json, validation
         return STANDARD_COLUMNS, table_rows, parsed_json
     finally:
@@ -1187,10 +1291,12 @@ def _reread_flagged_rows_with_beams(image_path: str, columns: list, table_rows: 
     canonical = load_canonical_rgb(image_path)
     img_np = np.array(canonical)
     rulings, header_bounds = detect_horizontal_rulings(img_np)
+    col_bounds = detect_vertical_columns(img_np)
+    active_bands = compute_active_row_bands(canonical, rulings, header_bounds, col_bounds=col_bounds)
     amt_idx = validation.get("amount_col_idx", len(columns) - 1)
     row_results = validation.get("row_results", [])
 
-    # Fast batched greedy read on flagged rows (fills missing amounts quickly)
+    # Fast batched greedy read on flagged rows (skip rows whose issue is only Description/Phantom, not amount)
     row_strip_prompt = (
         "Look at this full handwritten Urdu ledger row strip. "
         "Focus ONLY on the leftmost 'رقم روپیہ' (Amount) column on the far left side, and transcribe ONLY the exact "
@@ -1205,8 +1311,12 @@ def _reread_flagged_rows_with_beams(image_path: str, columns: list, table_rows: 
         for idx in sorted(set(flagged)):
             if idx >= len(table_rows) or idx >= len(row_results):
                 continue
+            r_status = row_results[idx].get("status", "")
+            if r_status in ("FOLIO_WITHOUT_DESC", "PHANTOM_ROW_SUSPECT"):
+                continue
             sp = extract_full_row_crop_for_row(
-                canonical, rulings, header_bounds, idx, len(table_rows), UPLOADS_DIR
+                canonical, rulings, header_bounds, idx, len(table_rows), UPLOADS_DIR,
+                active_bands=active_bands, col_bounds=col_bounds, strict_align=True,
             )
             if sp:
                 temp_strips.append(sp)
@@ -1257,7 +1367,8 @@ def _reread_flagged_rows_with_beams(image_path: str, columns: list, table_rows: 
             sp = strip_by_idx.get(idx)
             if not sp:
                 sp = extract_full_row_crop_for_row(
-                    canonical, rulings, header_bounds, idx, len(table_rows), UPLOADS_DIR
+                    canonical, rulings, header_bounds, idx, len(table_rows), UPLOADS_DIR,
+                    active_bands=active_bands, col_bounds=col_bounds, strict_align=True,
                 )
                 if sp:
                     temp_strips.append(sp)

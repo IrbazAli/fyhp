@@ -681,6 +681,31 @@ def validate_ledger_table(
             state = "AFTER_BALANCE"
             continue
 
+        # State: AFTER_BALANCE -> Auto-detect blank additions (اضافی) when followed by larger net balance
+        if state == "AFTER_BALANCE" and is_blank_desc and net_val is not None and last_net_idx is not None and idx + 1 < len(rows):
+            next_row = rows[idx + 1]
+            next_desc_val = str(next_row[desc_idx] if desc_idx is not None and desc_idx < len(next_row) else "").strip()
+            next_fol_val = str(next_row[fol_idx] if fol_idx is not None and fol_idx < len(next_row) else "").strip()
+            next_has_fol = bool(next_fol_val and next_fol_val not in ("—", "-"))
+            next_is_summary = (next_desc_val in ("", "—", "-") and not next_has_fol) or _is_cash(next_desc_val)
+            next_amt_val = clean_numeric_string(next_row[amt_idx] if amt_idx is not None and amt_idx < len(next_row) else "")
+            if next_is_summary and next_amt_val is not None and next_amt_val > net_val:
+                add_diff = abs((net_val + parsed_amt) - next_amt_val)
+                sub_diff = abs((net_val - parsed_amt) - next_amt_val)
+                if add_diff <= tolerance or add_diff < sub_diff * 0.25:
+                    block_rows = [(last_net_idx, net_val), (idx, parsed_amt)]
+                    block_sum = net_val + parsed_amt
+                    total_credit_sum += parsed_amt
+                    gross_val = None
+                    paid_val = None
+                    state = "COLLECTING"
+                    row_results.append({
+                        "index": idx, "status": "ADDITION_ROW", "row_role": "BALANCE_ADDITION",
+                        "is_valid": True, "requires_hitl": False, "parsed_amount": parsed_amt,
+                        "warning_message": ""
+                    })
+                    continue
+
         # State: AFTER_GROSS or AFTER_BALANCE -> Consecutive blank-desc OR خرچ = DAY_PAID_DEDUCTION
         if state in ("AFTER_GROSS", "AFTER_BALANCE") and (_is_kharch(desc) or is_blank_desc) and gross_val is not None:
             paid_val = parsed_amt
@@ -693,7 +718,7 @@ def validate_ledger_table(
             state = "AFTER_PAID"
             continue
 
-        # State: COLLECTING -> Check blank-description row (Subtotal vs Missing Name)
+        # State: COLLECTING -> Check blank-description row (Subtotal vs Phantom vs Missing Name)
         if state == "COLLECTING" and (desc == "" or desc == "—" or desc == "-"):
             # Look ahead to distinguish a mid-block missed description from a genuine day credit subtotal
             next_is_named_entry = False
@@ -701,6 +726,33 @@ def validate_ledger_table(
                 next_desc = str(rows[idx + 1][desc_idx] if desc_idx is not None and desc_idx < len(rows[idx + 1]) else "").strip()
                 if next_desc and next_desc not in ("—", "-") and not _is_kharch(next_desc) and not _is_cash(next_desc):
                     next_is_named_entry = True
+
+            # Folio-concatenation phantom guard (e.g. previous Folio '278' merged into '278400' splitting the block)
+            prev_fol_str = str(rows[idx - 1][fol_idx] if idx > 0 and fol_idx is not None and fol_idx < len(rows[idx - 1]) else "").strip()
+            prev_fol_digits = re.sub(r'\D', '', prev_fol_str)
+            amt_int_str = str(int(round(parsed_amt))) if parsed_amt >= 0 else ""
+            breaks_block = abs(round(block_sum, 2) - parsed_amt) > tolerance
+            is_folio_prefix_phantom = bool(
+                not has_folio
+                and prev_fol_digits
+                and len(prev_fol_digits) >= 2
+                and len(amt_int_str) > len(prev_fol_digits)
+                and amt_int_str.startswith(prev_fol_digits)
+                and breaks_block
+                and (next_is_named_entry or (block_sum > 0 and parsed_amt > block_sum * 3.0))
+            )
+            if is_folio_prefix_phantom:
+                flagged.append(idx)
+                row_results.append({
+                    "index": idx, "status": "PHANTOM_ROW_SUSPECT", "severity": "danger",
+                    "row_role": "CREDIT_ENTRY", "is_valid": False, "requires_hitl": True,
+                    "parsed_amount": parsed_amt,
+                    "warning_message": (
+                        f"Suspected phantom row (amount '{amt_int_str}' starts with previous Folio "
+                        f"'{prev_fol_digits}' and breaks block) — Keep (✓) or Cancel (✕) this row."
+                    ),
+                })
+                continue
 
             is_missing_name_guard = (
                 has_folio
@@ -756,7 +808,7 @@ def validate_ledger_table(
                     dup_target_idx: Optional[int] = None
                     for b_idx, b_val in block_rows:
                         if abs(b_val - signed_diff) <= tolerance and b_idx < len(row_results):
-                            if row_results[b_idx].get("status") == "FOLIO_WITHOUT_DESC":
+                            if row_results[b_idx].get("status") in ("FOLIO_WITHOUT_DESC", "MISSING_DESCRIPTION"):
                                 dup_target_idx = b_idx
                                 break
                     if dup_target_idx is None:
@@ -962,12 +1014,31 @@ def solve_block_with_beams(
         # Must strictly reduce flagged rows OR strictly increase verified_blocks without adding flags
         return score[0] < base_flags or (score[0] == base_flags and score[1] < -base_verified)
 
+    base_row_res = base_res.get("row_results", [])
+    verified_amts_by_row: Dict[int, float] = {}
+    for i, rr in enumerate(base_row_res):
+        if i < len(rows) and amt_idx < len(rows[i]) and rr.get("is_valid"):
+            nv = clean_numeric_string(rows[i][amt_idx])
+            if nv is not None:
+                verified_amts_by_row[i] = nv
+
+    def _is_neighbor_leak(target_idx: int, cand_val: float) -> bool:
+        orig_val = clean_numeric_string(rows[target_idx][amt_idx]) if target_idx < len(rows) and amt_idx < len(rows[target_idx]) else None
+        if orig_val is not None and abs(cand_val - orig_val) <= 1e-6:
+            return False
+        for nb in (target_idx - 1, target_idx + 1):
+            nb_val = verified_amts_by_row.get(nb)
+            if nb_val is not None and abs(cand_val - nb_val) <= 1e-6:
+                return True
+        return False
+
     # 1. Try single-row beam substitutions
     for r_idx, cands in beam_candidates_by_row.items():
         if r_idx >= len(rows):
             continue
         for rank, cand_str in enumerate(cands, start=1):
-            if clean_numeric_string(cand_str) is None:
+            cand_val = clean_numeric_string(cand_str)
+            if cand_val is None or _is_neighbor_leak(r_idx, cand_val):
                 continue
             trial = [list(r) for r in rows]
             trial[r_idx][amt_idx] = cand_str
@@ -986,10 +1057,12 @@ def solve_block_with_beams(
             for j in range(i + 1, len(row_keys)):
                 r1, r2 = row_keys[i], row_keys[j]
                 for rank1, c1 in enumerate(beam_candidates_by_row[r1][:3], start=1):
-                    if clean_numeric_string(c1) is None:
+                    v1 = clean_numeric_string(c1)
+                    if v1 is None or _is_neighbor_leak(r1, v1):
                         continue
                     for rank2, c2 in enumerate(beam_candidates_by_row[r2][:3], start=1):
-                        if clean_numeric_string(c2) is None:
+                        v2 = clean_numeric_string(c2)
+                        if v2 is None or _is_neighbor_leak(r2, v2):
                             continue
                         trial = [list(r) for r in rows]
                         trial[r1][amt_idx] = c1
